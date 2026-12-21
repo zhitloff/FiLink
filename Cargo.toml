@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/filink-protocol",
+  "crates/filink-vfs",
+  "crates/filink-discovery",
+  "crates/filink-server",
+  "crates/filink-client",
+  "crates/filink-core",
+  "crates/filink-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "fs",
+  "io-util",
+  "sync",
+  "time",
+] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
+bytes = "1"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["trace"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "json",
+  "stream",
+  "rustls-tls",
+] }
+socket2 = { version = "0.5", features = ["all"] }
+uuid = { version = "1", features = ["v4"] }
+gethostname = "0.5"
+directories = "5"
+if-addrs = "0.16"
+rune = { git = "https://github.com/anomalyco/rune", rev = "3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa" }
+
+# internal crates
+filink-protocol = { path = "crates/filink-protocol" }
+filink-vfs = { path = "crates/filink-vfs" }
+filink-discovery = { path = "crates/filink-discovery" }
+filink-server = { path = "crates/filink-server" }
+filink-client = { path = "crates/filink-client" }
+filink-core = { path = "crates/filink-core" }
+
+[profile.dev]
+opt-level = 0

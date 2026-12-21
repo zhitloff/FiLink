@@ -1,0 +1,1790 @@
+#![forbid(unsafe_code)]
+#![windows_subsystem = "windows"]
+
+//! FiLink — LAN file commander.
+//!
+//! All UI lives here as plain Rust view functions over one owned `State`
+//! struct; the network core runs on a Tokio worker (see `service.rs`) and
+//! talks to the UI through channels drained in `AppSpec::poll`.
+
+mod service;
+
+use filink_core::{CoreEvent, Direction, ServerStatus};
+use filink_discovery::DiscoveredDevice;
+use filink_protocol::{EntryKind, FileEntry};
+use std::time::Duration;
+
+use rune::tok::{self, Theme, radius, type_};
+use rune::{
+    App, AppHandle, AppSpec, Color, Cursor, Cx, El, Key, KeyEvent, LineCap, ScrollSpec, Shape,
+    TextEdit, Tx, WakeKey, canvas, col, el, row, spacer, text, text_input,
+};
+
+use service::{Command, Response, Service, format_age, format_size, now_ms};
+
+const ACCENT: Color = Color { r: 0.31, g: 0.50, b: 1.0, a: 1.0 };
+const DANGER: Color = Color { r: 0.92, g: 0.35, b: 0.35, a: 1.0 };
+const OK: Color = Color { r: 0.35, g: 0.80, b: 0.50, a: 1.0 };
+
+/// Desktop for two panes; below this the layout stacks into a single column
+/// with tabs (planned mobile/portrait mode).
+const WIDE_BREAKPOINT: f32 = 760.0;
+
+/// Key for the periodic poll timer.
+const POLL_WAKE: WakeKey = WakeKey::new(1);
+
+#[derive(Clone, Debug, PartialEq)]
+enum TransferStatus {
+    Active,
+    Done,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+struct Transfer {
+    id: String,
+    direction: Direction,
+    path: String,
+    done: u64,
+    total: u64,
+    status: TransferStatus,
+}
+
+#[derive(Clone, Debug)]
+struct Toast {
+    text: String,
+    error: bool,
+    until_ms: u64,
+}
+
+/// A pane showing a directory listing.
+#[derive(Clone, Debug, Default)]
+struct Pane {
+    path: String,
+    parent: Option<String>,
+    entries: Vec<FileEntry>,
+    total: u64,
+    loading: bool,
+    selected: Option<String>,
+}
+
+impl Pane {
+    fn selected_entry(&self) -> Option<&FileEntry> {
+        let path = self.selected.as_deref()?;
+        self.entries.iter().find(|e| e.path == path)
+    }
+
+    fn select(&mut self, path: &str) {
+        self.selected = if self.selected.as_deref() == Some(path) {
+            None
+        } else {
+            Some(path.to_string())
+        };
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MobileTab {
+    Local,
+    Remote,
+}
+
+struct State {
+    ready: bool,
+    status: Option<ServerStatus>,
+    devices: Vec<DiscoveredDevice>,
+    selected_device: Option<String>,
+
+    local: Pane,
+    remote: Pane,
+    mobile_tab: MobileTab,
+
+    transfers: Vec<Transfer>,
+    toast: Option<Toast>,
+
+    settings_open: bool,
+    alias_edit: TextEdit,
+
+    /// Set by headless demo scenes: `setup` then skips the network worker.
+    demo: bool,
+
+    service: Option<Service>,
+    handle: Option<AppHandle<State>>,
+}
+
+impl State {
+    fn new() -> Self {
+        State {
+            ready: false,
+            status: None,
+            devices: Vec::new(),
+            selected_device: None,
+            local: Pane { path: "/".into(), ..Pane::default() },
+            remote: Pane { path: "/".into(), ..Pane::default() },
+            mobile_tab: MobileTab::Local,
+            transfers: Vec::new(),
+            toast: None,
+            settings_open: false,
+            alias_edit: TextEdit::default(),
+            demo: false,
+            service: None,
+            handle: None,
+        }
+    }
+
+    fn send(&self, command: Command) {
+        if let Some(service) = &self.service {
+            service.send(command);
+        }
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) {
+        let text = text.into();
+        if error {
+            tracing::warn!(%text, "toast");
+        }
+        self.toast = Some(Toast {
+            text,
+            error,
+            until_ms: now_ms() + if error { 7000 } else { 4000 },
+        });
+    }
+
+    fn selected_device(&self) -> Option<&DiscoveredDevice> {
+        let fp = self.selected_device.as_deref()?;
+        self.devices.iter().find(|d| d.info.fingerprint == fp)
+    }
+
+    fn refresh(&mut self) {
+        self.send(Command::Rescan);
+        self.send(Command::BrowseLocal { path: self.local.path.clone() });
+    }
+
+    /// Drain everything the worker has sent so far. Returns whether anything
+    /// was applied. Shared by `poll` and the headless tests.
+    fn pump(&mut self) -> bool {
+        let mut events = Vec::new();
+        let mut responses = Vec::new();
+        if let Some(service) = &mut self.service {
+            while let Some(event) = service.try_event() {
+                events.push(event);
+            }
+            while let Some(response) = service.try_recv() {
+                responses.push(response);
+            }
+        }
+        let changed = !events.is_empty() || !responses.is_empty();
+        for event in events {
+            self.handle_event(event);
+        }
+        for response in responses {
+            self.handle_response(response);
+        }
+        changed
+    }
+
+    fn select_device(&mut self, fingerprint: &str) {
+        if self.selected_device.as_deref() == Some(fingerprint) {
+            return;
+        }
+        self.selected_device = Some(fingerprint.to_string());
+        self.remote = Pane { path: "/".into(), loading: true, ..Pane::default() };
+        self.send(Command::BrowsePeer {
+            fingerprint: fingerprint.to_string(),
+            path: "/".into(),
+        });
+        self.mobile_tab = MobileTab::Remote;
+    }
+
+    fn leave_device(&mut self) {
+        self.selected_device = None;
+        self.remote = Pane { path: "/".into(), ..Pane::default() };
+    }
+
+    fn local_up(&mut self) {
+        let Some(parent) = self.local.parent.clone() else { return };
+        self.load_local(&parent);
+    }
+
+    fn load_local(&mut self, path: &str) {
+        self.local.loading = true;
+        self.send(Command::BrowseLocal { path: path.to_string() });
+    }
+
+    fn remote_up(&mut self) {
+        let Some(parent) = self.remote.parent.clone() else { return };
+        self.load_remote(&parent);
+    }
+
+    fn load_remote(&mut self, path: &str) {
+        let Some(fp) = self.selected_device.clone() else { return };
+        self.remote.loading = true;
+        self.send(Command::BrowsePeer { fingerprint: fp, path: path.to_string() });
+    }
+
+    /// Single click / tap: select; double click or Enter: open. Directories
+    /// are always opened on a single activation as well, which is the tap
+    /// behaviour on touch devices.
+    fn activate_local(&mut self, entry: &FileEntry) {
+        if entry.kind == EntryKind::Directory {
+            self.load_local(&entry.path);
+        } else {
+            self.local.selected = Some(entry.path.clone());
+        }
+    }
+
+    fn activate_remote(&mut self, entry: &FileEntry) {
+        if entry.kind == EntryKind::Directory {
+            self.load_remote(&entry.path);
+        } else {
+            self.remote.selected = Some(entry.path.clone());
+        }
+    }
+
+    fn download_selected(&mut self) {
+        let Some(fp) = self.selected_device.clone() else {
+            self.toast("Сначала выберите устройство", true);
+            return;
+        };
+        let Some(entry) = self.remote.selected_entry().cloned() else {
+            return;
+        };
+        if entry.kind == EntryKind::Directory {
+            self.toast("Папки пока не скачиваются — выберите файл", true);
+            return;
+        }
+        self.send(Command::Download {
+            fingerprint: fp,
+            remote_path: entry.path,
+            dest_dir: self.local.path.clone(),
+        });
+    }
+
+    fn upload_selected(&mut self) {
+        let Some(fp) = self.selected_device.clone() else {
+            self.toast("Сначала выберите устройство", true);
+            return;
+        };
+        let Some(entry) = self.local.selected_entry().cloned() else {
+            self.toast("Выберите файл в локальной панели", true);
+            return;
+        };
+        if entry.kind == EntryKind::Directory {
+            self.toast("Папки пока не отправляются — выберите файл", true);
+            return;
+        }
+        self.send(Command::Upload {
+            fingerprint: fp,
+            local_path: entry.path,
+            remote_dir: self.remote.path.clone(),
+        });
+    }
+
+    fn toggle_server(&mut self) {
+        let running = self.status.as_ref().is_some_and(|s| s.running);
+        self.send(if running { Command::Stop } else { Command::Start });
+    }
+
+    fn handle_event(&mut self, event: CoreEvent) {
+        match event {
+            CoreEvent::DeviceFound { device } => {
+                self.devices
+                    .retain(|d| d.info.fingerprint != device.info.fingerprint);
+                self.devices.push(device);
+                self.devices.sort_by(|a, b| {
+                    a.info
+                        .alias
+                        .to_lowercase()
+                        .cmp(&b.info.alias.to_lowercase())
+                });
+                if self.selected_device.is_none() {
+                    self.selected_device = self.devices.first().map(|d| d.info.fingerprint.clone());
+                    if let Some(fp) = self.selected_device.clone() {
+                        self.remote = Pane { path: "/".into(), loading: true, ..Pane::default() };
+                        self.send(Command::BrowsePeer { fingerprint: fp, path: "/".into() });
+                    }
+                }
+            }
+            CoreEvent::DeviceLost { fingerprint } => {
+                self.devices.retain(|d| d.info.fingerprint != fingerprint);
+                if self.selected_device.as_deref() == Some(fingerprint.as_str()) {
+                    self.leave_device();
+                }
+            }
+            CoreEvent::ServerStarted { .. } | CoreEvent::ServerStopped => {
+                self.send(Command::Rescan);
+            }
+            CoreEvent::TransferProgress { id, direction, path, done, total } => {
+                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                    t.done = done;
+                    t.total = total;
+                    t.status = TransferStatus::Active;
+                } else {
+                    self.transfers.insert(
+                        0,
+                        Transfer {
+                            id,
+                            direction,
+                            path,
+                            done,
+                            total,
+                            status: TransferStatus::Active,
+                        },
+                    );
+                    self.transfers.truncate(20);
+                }
+            }
+            CoreEvent::TransferDone { id, direction, path } => {
+                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                    t.status = TransferStatus::Done;
+                    t.done = t.total;
+                } else {
+                    self.transfers.insert(
+                        0,
+                        Transfer {
+                            id,
+                            direction,
+                            path: path.clone(),
+                            done: 0,
+                            total: 0,
+                            status: TransferStatus::Done,
+                        },
+                    );
+                    self.transfers.truncate(20);
+                }
+                // The file we moved has landed on the other side; refresh the
+                // destination pane so it shows up.
+                match direction {
+                    Direction::Download => {
+                        let local = self.local.path.clone();
+                        self.load_local(&local);
+                        self.toast(format!("Скопировано: {path}"), false);
+                    }
+                    Direction::Upload => {
+                        if let Some(fp) = self.selected_device.clone() {
+                            self.send(Command::BrowsePeer {
+                                fingerprint: fp,
+                                path: self.remote.path.clone(),
+                            });
+                        }
+                        self.toast(format!("Отправлено: {path}"), false);
+                    }
+                }
+            }
+            CoreEvent::TransferFailed { id, direction, path, error } => {
+                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                    t.status = TransferStatus::Failed(error.clone());
+                } else {
+                    self.transfers.insert(
+                        0,
+                        Transfer {
+                            id,
+                            direction,
+                            path: path.clone(),
+                            done: 0,
+                            total: 0,
+                            status: TransferStatus::Failed(error.clone()),
+                        },
+                    );
+                    self.transfers.truncate(20);
+                }
+                self.toast(format!("{path}: {error}"), true);
+            }
+        }
+    }
+
+    fn handle_response(&mut self, response: Response) {
+        match response {
+            Response::Snapshot(snapshot) => {
+                if let Some(status) = snapshot.status {
+                    self.status = Some(status);
+                }
+                // The worker's own table is authoritative (it is fed by
+                // multicast discovery); the local list mirrors it.
+                self.devices = snapshot.devices;
+                if self.ready && self.selected_device.is_none() {
+                    self.selected_device = self.devices.first().map(|d| d.info.fingerprint.clone());
+                    if self.selected_device.is_some() {
+                        self.remote = Pane { path: "/".into(), loading: true, ..Pane::default() };
+                        if let Some(fp) = self.selected_device.clone() {
+                            self.send(Command::BrowsePeer { fingerprint: fp, path: "/".into() });
+                        }
+                    }
+                }
+            }
+            Response::Server(Ok(status)) => {
+                self.status = Some(status);
+            }
+            Response::Server(Err(err)) => self.toast(err, true),
+            Response::Local(Ok(page)) => {
+                self.local.path = page.path;
+                self.local.parent = page.parent;
+                self.local.total = page.total;
+                self.local.entries = page.entries;
+                if let Some(sel) = &self.local.selected
+                    && !self.local.entries.iter().any(|e| &e.path == sel)
+                {
+                    self.local.selected = None;
+                }
+                self.local.loading = false;
+            }
+            Response::Local(Err(err)) => {
+                self.local.loading = false;
+                self.toast(format!("Не удалось прочитать каталог: {err}"), true);
+            }
+            Response::Remote(Ok(page)) => {
+                self.remote.path = page.path;
+                self.remote.parent = page.parent;
+                self.remote.total = page.total;
+                self.remote.entries = page.entries;
+                self.remote.selected = None;
+                self.remote.loading = false;
+            }
+            Response::Remote(Err(err)) => {
+                self.remote.loading = false;
+                self.toast(format!("Устройство не ответило: {err}"), true);
+            }
+            Response::Transfer(Ok(_)) => {
+                // Final state arrives through `TransferDone`; nothing to do here.
+            }
+            Response::Transfer(Err(err)) => {
+                // `TransferFailed` already reported it through the event stream;
+                // only duplicate when no event will follow (e.g. timeout).
+                tracing::debug!(%err, "transfer command failed");
+            }
+            Response::Config(Ok(config)) => {
+                if let Some(status) = &mut self.status {
+                    status.alias = config.alias;
+                    status.root = config.shared_root.display().to_string();
+                    status.writable = config.allow_writes;
+                }
+            }
+            Response::Config(Err(err)) => self.toast(err, true),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rune entry points
+// ---------------------------------------------------------------------------
+
+fn init() -> State {
+    State::new()
+}
+
+fn setup(state: &mut State, _waker: rune::Waker) {
+    if state.demo {
+        return;
+    }
+    let config_dir = service::default_config_dir();
+    state.service = Some(Service::start(config_dir));
+}
+
+fn poll(state: &mut State, _now: f64, tx: &mut Tx) -> bool {
+    let mut changed = state.pump();
+    if !state.ready {
+        state.ready = true;
+        changed = true;
+    }
+    if let Some(toast) = &state.toast
+        && now_ms() >= toast.until_ms
+    {
+        state.toast = None;
+        changed = true;
+    }
+    // While there is an active transfer, keep polling often so progress bars
+    // animate smoothly; otherwise an idle window draws nothing.
+    if state
+        .transfers
+        .iter()
+        .any(|t| t.status == TransferStatus::Active)
+        || state.local.loading
+        || state.remote.loading
+    {
+        tx.wake_after_key(POLL_WAKE, Duration::from_millis(100));
+    } else {
+        tx.wake_after_key(POLL_WAKE, Duration::from_millis(400));
+    }
+    if changed {
+        tx.instant();
+    }
+    changed
+}
+
+fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    if ev.mods.cmd || ev.mods.ctrl {
+        if ev.key == Key::Function(5) {
+            state.refresh();
+            return true;
+        }
+        return false;
+    }
+    match ev.key {
+        Key::Escape if state.settings_open => {
+            state.settings_open = false;
+            true
+        }
+        Key::Function(5) => {
+            state.refresh();
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let dark = cx.system_dark();
+    let t = tok::theme(dark);
+    let width = cx.window_size().0;
+    let [top, right, bottom, left] = cx.safe_area();
+    let wide = width >= WIDE_BREAKPOINT;
+
+    let body: El = if wide {
+        wide_body(s, cx, t)
+    } else {
+        narrow_body(s, cx, t)
+    };
+
+    let mut root = col()
+        .key("root")
+        .w_full()
+        .h_full()
+        .pt(top)
+        .pr(right)
+        .pb(bottom.max(cx.keyboard_inset()))
+        .pl(left)
+        .fill(t.bg)
+        .child(topbar(s, cx, t, wide))
+        .child(body);
+
+    if s.settings_open {
+        root = root.child(settings_modal(s, t));
+    }
+    root
+}
+
+// ----- top bar -------------------------------------------------------------
+
+fn topbar(s: &State, cx: &mut Cx<State>, t: Theme, wide: bool) -> El {
+    let running = s.status.as_ref().is_some_and(|st| st.running);
+    let alias = s
+        .status
+        .as_ref()
+        .map(|st| st.alias.clone())
+        .or_else(|| s.selected_device().map(|d| d.info.alias.clone()))
+        .unwrap_or_else(|| "FiLink".into());
+    let port = s.status.as_ref().map(|st| st.port).unwrap_or(53317);
+
+    let dot = el()
+        .size(8.0, 8.0)
+        .radius(4.0)
+        .fill(if running { OK } else { t.text_secondary.alpha(0.5) });
+    let status_text = text(if running {
+        format!("приём · порт {port}")
+    } else {
+        "приём выключен".to_string()
+    })
+    .font(type_::LABEL)
+    .color(t.text_secondary);
+    let toggle = button(
+        "server-toggle",
+        if running { "Остановить" } else { "Запустить" },
+        false,
+        t,
+    )
+    .on_press(|s: &mut State| s.toggle_server());
+
+    let gear = icon_button("settings", icon_settings(t.text_secondary), "Настройки", t, |s: &mut State, _| {
+        if s.settings_open {
+            s.settings_open = false;
+        } else {
+            open_settings(s);
+        }
+    });
+
+    let left = row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            el()
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .fill(ACCENT)
+                .center()
+                .child(text("F").font(type_::LABEL).color(Color::WHITE)),
+        )
+        .child(
+            col()
+                .gap(1.0)
+                .shrink()
+                .child(
+                    text("FiLink")
+                        .role("heading")
+                        .level(1)
+                        .font(type_::TITLE)
+                        .color(t.text),
+                )
+                .child(
+                    text(alias)
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .truncate()
+                        .max_w(180.0),
+                ),
+        );
+
+    let mut right = row().gap(8.0).center_y().child(dot).child(status_text).child(toggle);
+    if wide {
+        right = right.child(gear);
+    }
+
+    let mut bar = row()
+        .key("topbar")
+        .w_full()
+        .h(48.0)
+        .px(14.0)
+        .gap(10.0)
+        .center_y()
+        .justify_between()
+        .fill(t.bg)
+        .child(left)
+        .child(right);
+
+    if !wide {
+        // Keep the gear reachable on narrow screens next to the toggle.
+        bar = bar.child(spacer().shrink()).child(icon_button(
+            "settings",
+            icon_settings(t.text_secondary),
+            "Настройки",
+            t,
+            |s: &mut State, _| {
+                if s.settings_open {
+                    s.settings_open = false;
+                } else {
+                    open_settings(s);
+                }
+            },
+        ));
+    }
+    let _ = cx;
+    bar.border(1.0, t.separator)
+}
+
+// ----- wide (desktop) layout: devices + two panes + transfers -------------
+
+fn wide_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
+    let panes = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(pane_view(s, Panel::Local, t, true))
+        .child(transfer_column(s, t))
+        .child(pane_view(s, Panel::Remote, t, true));
+
+    let mut body = col()
+        .key("wide-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(12.0)
+        .pb(10.0)
+        .gap(10.0)
+        .child(devices_strip(s, cx, t))
+        .child(panes)
+        .child(transfers_view(s, t, true));
+    if let Some(toast) = &s.toast {
+        // Overlay the toast at the bottom-right, above the transfer strip.
+        body = body.child(toast_view(toast, t));
+    }
+    body
+}
+
+/// One compact row of discovered devices; the selected one is highlighted.
+fn devices_strip(s: &State, _cx: &mut Cx<State>, t: Theme) -> El {
+    let mut strip = row().key("devices")
+        .w_full()
+        .h(40.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text("Устройства")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        );
+
+    if s.devices.is_empty() {
+        strip = strip.child(
+            text("пока никого не видно — убедитесь, что сеть локальная (private)")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .truncate(),
+        );
+    } else {
+        for device in &s.devices {
+            let fp = device.info.fingerprint.clone();
+            let selected = s.selected_device.as_deref() == Some(fp.as_str());
+            let fill = if selected { ACCENT.alpha(if t.text == tok::theme(true).text { 0.22 } else { 0.14 }) } else { t.card };
+            let border = if selected { ACCENT.alpha(0.6) } else { t.card_border };
+            let chip = row()
+                .key(format!("device-{fp}"))
+                .role("button")
+                .label(device.info.alias.clone())
+                .focusable(true)
+                .focus_on_press()
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .h(32.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .radius(radius::MD)
+                .fill(fill)
+                .border(1.0, border)
+                .hover_fill(t.hover)
+                .press_fill(t.press)
+                .on_press(move |s: &mut State| s.select_device(&fp))
+                .child(
+                    text(device.info.alias.clone())
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .truncate()
+                        .max_w(160.0),
+                )
+                .child(
+                    text(format!(":{}", device.info.port))
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                );
+            strip = strip.child(chip);
+        }
+    }
+
+    strip.child(spacer().shrink()).child(
+        button("refresh", "Обновить", false, t)
+            .on_press(|s: &mut State| s.refresh()),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Local,
+    Remote,
+}
+
+fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
+    let (pane, title, subtitle): (&Pane, String, String) = match which {
+        Panel::Local => (
+            &s.local,
+            "Локально".to_string(),
+            s.status
+                .as_ref()
+                .map(|st| st.root.clone())
+                .unwrap_or_else(|| "…".into()),
+        ),
+        Panel::Remote => {
+            let title = s
+                .selected_device()
+                .map(|d| d.info.alias.clone())
+                .unwrap_or_else(|| "Удалённое".into());
+            let sub = s
+                .selected_device()
+                .map(|d| format!("{}:{}", d.addresses.first().map(|ip| ip.to_string()).unwrap_or_default(), d.info.port))
+                .unwrap_or_else(|| "выберите устройство".into());
+            (&s.remote, title, sub)
+        }
+    };
+
+    let can_up = pane.parent.is_some();
+    let up = icon_button(
+        if which == Panel::Local { "local-up" } else { "remote-up" },
+        icon_arrow_up(t.text_secondary),
+        "На уровень выше",
+        t,
+        move |s: &mut State, _| match which {
+            Panel::Local => s.local_up(),
+            Panel::Remote => s.remote_up(),
+        },
+    )
+    .disabled(!can_up);
+
+    let header = row()
+        .w_full()
+        .h(42.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            col()
+                .gap(1.0)
+                .grow(1.0)
+                .shrink()
+                .child(text(title.clone()).font(type_::TITLE).color(t.text).truncate())
+                .child(
+                    text(subtitle)
+                        .font(type_::LABEL)
+                        .color(t.text_secondary)
+                        .truncate(),
+                ),
+        )
+        .child(up);
+
+    let path_label = if which == Panel::Remote && s.selected_device().is_none() {
+        "—".to_string()
+    } else {
+        pane.path.clone()
+    };
+    let pathbar = row()
+        .w_full()
+        .h(28.0)
+        .px(12.0)
+        .center_y()
+        .fill(t.card.alpha(0.6))
+        .border(1.0, t.separator)
+        .child(
+            text(path_label)
+                .font(type_::MONO_CAPTION)
+                .color(if which == Panel::Remote && s.selected_device().is_none() {
+                    t.text_secondary
+                } else {
+                    ACCENT
+                })
+                .truncate(),
+        );
+
+    let body = pane_list(s, which, pane, t);
+
+    let mut card = col()
+        .key(if which == Panel::Local { "local-pane" } else { "remote-pane" })
+        .role("region")
+        .label(title)
+        .grow(1.0)
+        .shrink()
+        .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .clip_rounded(radius::LG)
+        .child(header)
+        .child(pathbar)
+        .child(body);
+
+    if wide {
+        // Equal widths regardless of content: `.grow(1.0)` already sets
+        // `flex: 1 1 0` (zero basis + shrink) in Rune's layout engine.
+    } else {
+        card = card.w_full().h_full();
+    }
+    card
+}
+
+fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
+    let empty = if which == Panel::Local {
+        "Папка пуста".to_string()
+    } else if s.selected_device.is_none() {
+        "Выберите устройство в списке выше".to_string()
+    } else {
+        "Папка пуста".to_string()
+    };
+
+    if pane.loading && pane.entries.is_empty() {
+        return col()
+            .key("loading")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .center()
+            .child(text("Загрузка…").font(type_::BODY).color(t.text_secondary));
+    }
+
+    if pane.entries.is_empty() {
+        return col()
+            .key("empty")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .px(16.0)
+            .center()
+            .child(text(empty).font(type_::BODY).color(t.text_secondary));
+    }
+
+    let now = now_ms();
+    let mut list = col().key(format!("list-{}", pane.path)).w_full().gap(1.0);
+    for entry in &pane.entries {
+        let selected = pane.selected.as_deref() == Some(entry.path.as_str());
+        let path = entry.path.clone();
+        let row_el = file_row(entry, selected, now, t, which)
+            .on_press(move |s: &mut State| match which {
+                Panel::Local => {
+                    let entry = s.local.entries.iter().find(|e| e.path == path).cloned();
+                    match entry {
+                        Some(e) if e.kind != EntryKind::Directory => s.local.select(&e.path),
+                        Some(e) => s.activate_local(&e),
+                        None => {}
+                    }
+                }
+                Panel::Remote => {
+                    let entry = s.remote.entries.iter().find(|e| e.path == path).cloned();
+                    match entry {
+                        Some(e) if e.kind != EntryKind::Directory => s.remote.select(&e.path),
+                        Some(e) => s.activate_remote(&e),
+                        None => {}
+                    }
+                }
+            });
+        list = list.child(row_el);
+    }
+
+    let footer = row()
+        .w_full()
+        .h(26.0)
+        .px(12.0)
+        .center_y()
+        .fill(t.card.alpha(0.6))
+        .border(1.0, t.separator)
+        .child(
+            text(format!("{} объектов", pane.total))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+
+    col()
+        .key("viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(
+            col()
+                .key("scroller")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
+        .child(footer)
+}
+
+fn file_row(entry: &FileEntry, selected: bool, now_ms: u64, t: Theme, which: Panel) -> El {
+    let kind_icon = match entry.kind {
+        EntryKind::Directory => icon_folder(if selected { ACCENT } else { t.text_secondary }),
+        EntryKind::Symlink => icon_link(t.text_secondary),
+        EntryKind::File => icon_file(t.text_secondary),
+    };
+    let fill = if selected { ACCENT.alpha(0.16) } else { Color::TRANSPARENT };
+    let name_color = if entry.hidden { t.text_secondary } else { t.text };
+    let size = format_size(entry.size, entry.kind);
+    let age = format_age(entry.modified, now_ms);
+
+    row()
+        .key(format!("{}-{}", if which == Panel::Local { "l" } else { "r" }, entry.path))
+        .role("button")
+        .label(entry.name.clone())
+        .focusable(true)
+        .focus_on_press()
+        .press_on_return()
+        .selectable(false)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(fill)
+        .hover_fill(t.hover)
+        .press_fill(t.press)
+        .child(kind_icon)
+        .child(
+            text(entry.name.clone())
+                .font(type_::BODY)
+                .color(name_color)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            text(size)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .w(72.0)
+                .truncate(),
+        )
+        .child(
+            text(age)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .w(76.0)
+                .truncate(),
+        )
+}
+
+/// The two big copy buttons between the panes (desktop), plus a hint of what
+/// they would move right now.
+fn transfer_column(s: &State, t: Theme) -> El {
+    let has_device = s.selected_device.is_some();
+    let up_ready = has_device
+        && s.local
+            .selected_entry()
+            .is_some_and(|e| e.kind != EntryKind::Directory);
+    let down_ready = has_device
+        && s.remote
+            .selected_entry()
+            .is_some_and(|e| e.kind != EntryKind::Directory);
+
+    let up = copy_button(
+        "upload",
+        "→",
+        "Отправить выбранный файл на устройство",
+        up_ready,
+        t,
+        |s: &mut State| s.upload_selected(),
+    );
+    let down = copy_button(
+        "download",
+        "←",
+        "Скачать выбранный файл в локальную папку",
+        down_ready,
+        t,
+        |s: &mut State| s.download_selected(),
+    );
+
+    col()
+        .key("transfer-col")
+        .w(56.0)
+        .h_full()
+        .center()
+        .gap(10.0)
+        .child(up)
+        .child(down)
+}
+
+fn copy_button(
+    key: &'static str,
+    glyph: &'static str,
+    label: &'static str,
+    enabled: bool,
+    t: Theme,
+    action: fn(&mut State),
+) -> El {
+    let base = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .size(42.0, 42.0)
+        .center()
+        .radius(radius::MD)
+        .fill(if enabled { ACCENT } else { t.control_off })
+        .hover_fill(if enabled { ACCENT.brightness(1.08) } else { t.control_off })
+        .press_fill(if enabled { ACCENT.brightness(0.92) } else { t.control_off })
+        .child(
+            text(glyph)
+                .font(type_::TITLE)
+                .color(if enabled { Color::WHITE } else { t.text_secondary }),
+        );
+    if enabled {
+        base.on_press(action)
+    } else {
+        base.disabled(true).opacity(0.6)
+    }
+}
+
+/// Recent transfers as a compact bottom strip (desktop) or a small list.
+fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
+    let active: Vec<&Transfer> = s
+        .transfers
+        .iter()
+        .filter(|tr| tr.status == TransferStatus::Active)
+        .collect();
+    if active.is_empty() && s.transfers.is_empty() {
+        return col().key("transfers-empty");
+    }
+
+    let mut bar = row()
+        .key("transfers")
+        .w_full()
+        .min_h(34.0)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .child(text("Передачи").font(type_::SECTION).color(t.text_secondary));
+
+    let shown: Vec<&Transfer> = if wide {
+        s.transfers.iter().take(4).collect()
+    } else {
+        s.transfers.iter().take(2).collect()
+    };
+
+    for tr in shown {
+        let arrow = match tr.direction {
+            Direction::Download => "←",
+            Direction::Upload => "→",
+        };
+        let name = tr.path.rsplit('/').next().unwrap_or(&tr.path).to_string();
+        let (status_color, status_text) = match &tr.status {
+            TransferStatus::Active => {
+                let pct = if tr.total > 0 {
+                    format!("{}%", tr.done * 100 / tr.total)
+                } else {
+                    String::new()
+                };
+                (ACCENT, pct)
+            }
+            TransferStatus::Done => (OK, "готово".into()),
+            TransferStatus::Failed(_) => (DANGER, "ошибка".into()),
+        };
+        let bar_width = if tr.total > 0 {
+            (tr.done as f32 / tr.total as f32).clamp(0.0, 1.0) * 110.0
+        } else if tr.status == TransferStatus::Done {
+            110.0
+        } else {
+            0.0
+        };
+        let track = el()
+            .w(110.0)
+            .h(4.0)
+            .radius(2.0)
+            .fill(t.control_off)
+            .child(el().w(bar_width).h(4.0).radius(2.0).fill(status_color));
+
+        bar = bar.child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .shrink()
+                .child(text(arrow).font(type_::LABEL).color(t.text_secondary))
+                .child(
+                    text(name)
+                        .font(type_::LABEL)
+                        .color(t.text)
+                        .truncate()
+                        .max_w(160.0),
+                )
+                .child(track)
+                .child(text(status_text).font(type_::MONO_CAPTION).color(status_color)),
+        );
+    }
+    bar
+}
+
+// ----- narrow (portrait / phone) layout ------------------------------------
+
+fn narrow_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
+    let devices = devices_strip(s, cx, t);
+    let tabs = row()
+        .w_full()
+        .h(40.0)
+        .px(12.0)
+        .gap(6.0)
+        .center_y()
+        .child(tab_button("tab-local", "Локально", s.mobile_tab == MobileTab::Local, t, |s: &mut State| {
+            s.mobile_tab = MobileTab::Local;
+        }))
+        .child(tab_button("tab-remote", "Удалённое", s.mobile_tab == MobileTab::Remote, t, |s: &mut State| {
+            s.mobile_tab = MobileTab::Remote;
+        }))
+        .child(spacer().shrink())
+        .child(copy_button(
+            "narrow-copy",
+            if s.mobile_tab == MobileTab::Local { "→" } else { "←" },
+            "Копировать выбранный файл",
+            s.selected_device().is_some()
+                && match s.mobile_tab {
+                    MobileTab::Local => s.local.selected_entry().is_some_and(|e| e.kind != EntryKind::Directory),
+                    MobileTab::Remote => s.remote.selected_entry().is_some_and(|e| e.kind != EntryKind::Directory),
+                },
+            t,
+            |s: &mut State| match s.mobile_tab {
+                MobileTab::Local => s.upload_selected(),
+                MobileTab::Remote => s.download_selected(),
+            },
+        ));
+
+    let pane = match s.mobile_tab {
+        MobileTab::Local => pane_view(s, Panel::Local, t, false),
+        MobileTab::Remote => pane_view(s, Panel::Remote, t, false),
+    };
+
+    col()
+        .key("narrow-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(10.0)
+        .pb(10.0)
+        .gap(8.0)
+        .child(devices)
+        .child(tabs)
+        .child(pane)
+        .child(transfers_view(s, t, false))
+}
+
+fn tab_button(
+    key: &'static str,
+    label: &'static str,
+    active: bool,
+    t: Theme,
+    action: fn(&mut State),
+) -> El {
+    el()
+        .key(key)
+        .role("tab")
+        .label(label)
+        .checked(active)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(32.0)
+        .px(14.0)
+        .center()
+        .radius(radius::MD)
+        .fill(if active { ACCENT.alpha(0.18) } else { Color::TRANSPARENT })
+        .border(1.0, if active { ACCENT.alpha(0.6) } else { Color::TRANSPARENT })
+        .child(text(label).font(type_::LABEL).color(if active { t.text } else { t.text_secondary }))
+        .on_press(action)
+}
+
+// ----- settings modal ------------------------------------------------------
+
+fn settings_modal(s: &State, t: Theme) -> El {
+    let alias_field = text_input(&s.alias_edit, type_::BODY)
+        .key("settings-alias")
+        .label("Имя устройства")
+        .single_line()
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .radius(radius::SM)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .focus_border(ACCENT)
+        .on_edit(|s: &mut State| &mut s.alias_edit)
+        .on_submit(|s: &mut State, _| save_alias(s));
+
+    let root_text = s
+        .status
+        .as_ref()
+        .map(|st| st.root.clone())
+        .unwrap_or_else(|| "…".into());
+    let writable = s.status.as_ref().is_some_and(|st| st.writable);
+
+    let dialog = col()
+        .key("settings-dialog")
+        .role("dialog")
+        .label("Настройки")
+        .w(420.0)
+        .max_w_full()
+        .padding(20.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(12.0, 28.0, t.shadow)
+        .modal_tx(true, |s: &mut State, _| s.settings_open = false)
+        .on_escape(|s: &mut State, _| s.settings_open = false)
+        .child(
+            text("Настройки")
+                .role("heading")
+                .level(2)
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(text("Имя устройства").font(type_::LABEL).color(t.text_secondary))
+        .child(alias_field)
+        .child(
+            button("settings-save-alias", "Сохранить имя", true, t).on_press(save_alias),
+        )
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(text("Открытая папка").font(type_::LABEL).color(t.text_secondary))
+        .child(
+            text(root_text)
+                .font(type_::MONO_CAPTION)
+                .color(t.text)
+                .wrap(),
+        )
+        .child(
+            text(format!("Запись для других: {}", if writable { "включена" } else { "выключена" }))
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    button("settings-close", "Закрыть", false, t)
+                        .on_press(|s: &mut State| s.settings_open = false),
+                ),
+        );
+
+    el().key("settings-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+        .child(dialog)
+}
+
+fn save_alias(s: &mut State) {
+    let alias = s.alias_edit.text.trim().to_string();
+    if alias.is_empty() {
+        s.toast("Имя не может быть пустым", true);
+        return;
+    }
+    s.send(Command::SetAlias { alias });
+    s.toast("Имя сохранено", false);
+}
+
+/// Open the settings dialog, seeding the alias field with the current name.
+fn open_settings(s: &mut State) {
+    let alias = s
+        .status
+        .as_ref()
+        .map(|st| st.alias.clone())
+        .unwrap_or_default();
+    s.alias_edit.replace_text(alias);
+    s.settings_open = true;
+}
+
+// ----- toast ---------------------------------------------------------------
+
+/// Toast pinned to the bottom-right of the current container, out of flow.
+fn toast_view(toast: &Toast, t: Theme) -> El {
+    let accent = if toast.error { DANGER } else { ACCENT };
+    el()
+        .key("toast")
+        .pin(None, None, Some(16.0), Some(16.0))
+        .max_w(420.0)
+        .px(14.0)
+        .py(10.0)
+        .radius(radius::MD)
+        .fill(t.card)
+        .border(1.0, accent.alpha(0.6))
+        .shadow(8.0, 20.0, t.shadow)
+        .child(
+            text(toast.text.clone())
+                .font(type_::LABEL)
+                .color(if toast.error { DANGER } else { t.text })
+                .wrap(),
+        )
+}
+
+// ----- primitives ----------------------------------------------------------
+
+fn button(key: &'static str, label: &'static str, primary: bool, t: Theme) -> El {
+    let fill = if primary { ACCENT } else { t.control_off };
+    let ink = if primary { Color::WHITE } else { t.text };
+    el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(radius::MD)
+        .fill(fill)
+        .hover_fill(if primary { ACCENT.brightness(1.08) } else { t.hover })
+        .press_fill(if primary { ACCENT.brightness(0.92) } else { t.press })
+        .child(text(label).font(type_::LABEL).color(ink))
+}
+
+fn icon_button(
+    key: &'static str,
+    icon: El,
+    label: &'static str,
+    t: Theme,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .size(30.0, 30.0)
+        .center()
+        .radius(radius::MD)
+        .hover_fill(t.hover)
+        .press_fill(t.press)
+        .on_press(action)
+        .child(icon)
+}
+
+// ----- vector icons (16 px viewBox) ----------------------------------------
+
+fn stroke_icon(d: &str, size: f32, color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(16.0, 16.0)
+        .stroke_svg(d, 1.5, LineCap::Round, color);
+    canvas(shape).size(size, size)
+}
+
+fn icon_settings(color: Color) -> El {
+    stroke_icon("M8 10.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zM8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M12.6 3.4l-1.3 1.3M4.7 11.3l-1.3 1.3", 16.0, color)
+}
+
+fn icon_arrow_up(color: Color) -> El {
+    stroke_icon("M8 13V3M4 7l4-4 4 4", 16.0, color)
+}
+
+fn icon_folder(color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(16.0, 16.0)
+        .stroke_svg("M1.5 4.5h4.2l1.5 1.6h7.3v5.9a1 1 0 0 1-1 1H2.5a1 1 0 0 1-1-1z", 1.4, LineCap::Round, color);
+    canvas(shape).size(16.0, 16.0)
+}
+
+fn icon_file(color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(16.0, 16.0)
+        .stroke_svg("M4 1.8h5l3 3v9.4H4zM9 1.8v3h3", 1.4, LineCap::Round, color);
+    canvas(shape).size(16.0, 16.0)
+}
+
+fn icon_link(color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(16.0, 16.0)
+        .stroke_svg("M6.5 9.5l3-3M7.5 4.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1M8.5 11.5l-1 1a2.5 2.5 0 0 1-3.5-3.5l1-1", 1.4, LineCap::Round, color);
+    canvas(shape).size(16.0, 16.0)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Demo scenes for headless screenshots: `--scene demo --snap out.png`.
+fn seed_demo(s: &mut State) {
+    use filink_protocol::{Capabilities, DeviceInfo, DeviceType};
+    s.demo = true;
+    s.status = Some(ServerStatus {
+        running: true,
+        port: 53317,
+        root: "C:\\Users\\Paul\\Documents".into(),
+        writable: true,
+        alias: "Legion-PC".into(),
+        fingerprint: "ui".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    });
+    let mk = |alias: &str, fp: &str, port: u16, kind: DeviceType| DiscoveredDevice {
+        info: DeviceInfo {
+            alias: alias.into(),
+            version: "0.1".into(),
+            device_model: None,
+            device_type: kind,
+            fingerprint: fp.into(),
+            port,
+            protocol: "http".into(),
+            capabilities: Capabilities::default(),
+        },
+        addresses: vec!["192.168.1.42".parse().unwrap()],
+        last_seen: 0,
+    };
+    s.devices = vec![
+        mk("Legion-PC", "a", 53317, DeviceType::Desktop),
+        mk("Pixel 8", "b", 53318, DeviceType::Mobile),
+    ];
+    s.selected_device = Some("a".into());
+    let now = now_ms();
+    let entry = |name: &str, path: &str, kind: EntryKind, size: u64, age_s: u64| FileEntry {
+        name: name.into(),
+        path: path.into(),
+        kind,
+        size,
+        modified: Some(now - age_s * 1000),
+        hidden: false,
+        readonly: false,
+    };
+    s.local.path = "/".into();
+    s.local.parent = None;
+    s.local.total = 4;
+    s.local.entries = vec![
+        entry("Документы", "/Документы", EntryKind::Directory, 0, 3600),
+        entry("Фото", "/Фото", EntryKind::Directory, 0, 86_400),
+        entry("отчёт.pdf", "/отчёт.pdf", EntryKind::File, 2_400_000, 120),
+        entry("заметки.txt", "/заметки.txt", EntryKind::File, 1_800, 43_200),
+    ];
+    s.local.selected = Some("/отчёт.pdf".into());
+    s.remote.path = "/".into();
+    s.remote.parent = None;
+    s.remote.total = 3;
+    s.remote.entries = vec![
+        entry("Видео", "/Видео", EntryKind::Directory, 0, 7200),
+        entry("архив.zip", "/архив.zip", EntryKind::File, 52_000_000, 600),
+        entry("письмо.txt", "/письмо.txt", EntryKind::File, 900, 86_400),
+    ];
+    s.remote.selected = Some("/архив.zip".into());
+}
+
+fn scene_settings(s: &mut State) {
+    seed_demo(s);
+    open_settings(s);
+}
+
+/// Scene table for `--scene <name>` (headless screenshots).
+const SCENES: &[(&str, fn(&mut State))] = &[("demo", seed_demo), ("settings", scene_settings)];
+
+fn spec() -> AppSpec<State> {
+    AppSpec {
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        scenes: SCENES,
+        ..AppSpec::new("FiLink", (1180.0, 760.0), init, view)
+    }
+}
+
+fn main() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,filink=off,warn")),
+        )
+        .try_init();
+
+    let app = App::new(spec());
+    let handle = app.handle();
+    // Keep the handle on the state: background work added later (folder
+    // picker, long jobs) can wake the UI through `AppHandle::update`.
+    app.init(move || {
+        let mut state = State::new();
+        state.handle = Some(handle.clone());
+        state
+    })
+    .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn renders_without_a_device_list() {
+        let mut rt = Runtime::new(State::new(), view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("topbar").is_some());
+        assert!(rt.find("local-pane").is_some());
+        assert!(rt.find("remote-pane").is_some());
+    }
+
+    #[test]
+    fn narrow_layout_switches_to_tabs() {
+        let mut rt = Runtime::new(State::new(), view, (420.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("tab-local").is_some());
+        assert!(rt.find("tab-remote").is_some());
+        let (x, y) = rt.find("tab-remote").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.mobile_tab == MobileTab::Remote);
+    }
+
+    #[test]
+    fn selects_a_device_on_press() {
+        let mut state = State::new();
+        state.devices.push(DiscoveredDevice {
+            info: filink_protocol::DeviceInfo {
+                alias: "Test".into(),
+                version: "0.1".into(),
+                device_model: None,
+                device_type: filink_protocol::DeviceType::Desktop,
+                fingerprint: "fp-test".into(),
+                port: 53317,
+                protocol: "http".into(),
+                capabilities: Default::default(),
+            },
+            addresses: vec!["127.0.0.1".parse().unwrap()],
+            last_seen: 0,
+        });
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("device-fp-test").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.selected_device.as_deref(), Some("fp-test"));
+    }
+
+    /// Headless end-to-end check of the UI state against the real Tokio
+    /// worker: the UI's core browses a local folder, then a `Core` peer is
+    /// discovered and a file is downloaded from it into the UI's own share.
+    ///
+    /// The download uses a local peer core bound to loopback and started only
+    /// after discovery (see `Core::browse` / `Core::download` in
+    /// `filink-core`), so the test also exercises the UI's `Service` command
+    /// pump, the event stream (`TransferProgress` / `TransferDone`), and the
+    /// destination refresh. Requires the network core to start
+    /// (port 53317/UDP+TCP): when the port or multicast is blocked, skip with
+    /// `FILINK_E2E=0`.
+    #[test]
+    fn service_bridge_browses_and_downloads() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+            )
+            .try_init();
+        if std::env::var("FILINK_E2E").map(|v| v == "0").unwrap_or(false) {
+            return;
+        }
+        use filink_core::Core;
+        use std::time::{Duration, Instant};
+
+        let base = std::env::temp_dir().join(format!("filink-app-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let peer_share = base.join("peer-share");
+        let local_share = base.join("local-share");
+        std::fs::create_dir_all(&peer_share).unwrap();
+        std::fs::create_dir_all(&local_share).unwrap();
+        let payload = "привет, мир";
+        std::fs::write(peer_share.join("hello.txt"), payload).unwrap();
+        std::fs::write(local_share.join("local.txt"), "local file").unwrap();
+
+        // The peer is a second real core (the UI never drives it). It announces
+        // over the same multicast group and serves its share over HTTP. Keep
+        // its runtime alive for the whole test: dropping it would stop the
+        // peer's discovery task and the peer would fall silent.
+        let peer_rt = tokio::runtime::Runtime::new().unwrap();
+        let peer = peer_rt.block_on(async {
+            let peer = Core::new(base.join("peer-core")).unwrap();
+            peer.set_share(peer_share.clone(), true).await.unwrap();
+            peer.set_alias("FILINK-TEST-PEER".into()).await.unwrap();
+            peer.start().await.unwrap();
+            peer
+        });
+
+        // The UI side: State + Service + worker core in a private config dir.
+        // Pre-seed `config.json` so the core boots with the private share and
+        // does not need a restart (two cores on one host already share the
+        // multicast port; a third socket would steal unicast replies).
+        let ui_dir = base.join("ui-core");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        let config = serde_json::json!({
+            "alias": "FILINK-TEST-UI",
+            "sharedRoot": local_share,
+            "port": 53317,
+            "allowWrites": true,
+        });
+        std::fs::write(ui_dir.join("config.json"), config.to_string()).unwrap();
+
+        let mut state = State::new();
+        state.service = Some(Service::start(ui_dir));
+
+        let wait_until = |state: &mut State, cond: &mut dyn FnMut(&mut State) -> bool, timeout: Duration| -> bool {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                state.pump();
+                if cond(state) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        };
+
+        assert!(
+            wait_until(&mut state, &mut |s| s.status.is_some(), Duration::from_secs(10)),
+            "initial snapshot should arrive"
+        );
+
+        // Local browse through the bridge.
+        state.local.loading = true;
+        state.send(Command::BrowseLocal { path: "/".into() });
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| !s.local.loading && s.local.entries.iter().any(|e| e.name == "local.txt"),
+                Duration::from_secs(10),
+            ),
+            "local browse should list the private share, toast: {:?}",
+            state.toast
+        );
+
+        // Wait for the peer to be discovered over multicast. Both cores
+        // announce a startup burst; the peer's next heartbeat is 8 s away, so
+        // allow for the TTL.
+        let discovered = wait_until(
+            &mut state,
+            &mut |s| s.devices.iter().any(|d| d.info.alias == "FILINK-TEST-PEER"),
+            Duration::from_secs(25),
+        );
+        if !discovered {
+            // No multicast on this machine: the local part above still ran.
+            state.send(Command::Stop);
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = peer.stop();
+            let _ = std::fs::remove_dir_all(&base);
+            eprintln!(
+                "skipping peer part: multicast discovery unavailable (status: {:?}, devices seen: {}, last toast: {:?})",
+                state.status.as_ref().map(|s| (s.running, s.port)),
+                state.devices.len(),
+                state.toast.as_ref().map(|t| &t.text),
+            );
+            return;
+        }
+
+        let fp = state
+            .devices
+            .iter()
+            .find(|d| d.info.alias == "FILINK-TEST-PEER")
+            .unwrap()
+            .info
+            .fingerprint
+            .clone();
+        state.select_device(&fp);
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| !s.remote.loading && s.remote.entries.len() == 1,
+                Duration::from_secs(10),
+            ),
+            "remote browse should list the peer's folder, toast: {:?}",
+            state.toast
+        );
+        assert_eq!(state.remote.entries[0].name, "hello.txt");
+
+        // Download it into the local share root.
+        state.send(Command::Download {
+            fingerprint: fp,
+            remote_path: "/hello.txt".into(),
+            dest_dir: "/".into(),
+        });
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| s.transfers.iter().any(|t| t.status == TransferStatus::Done),
+                Duration::from_secs(20),
+            ),
+            "download should finish, transfers: {:?}",
+            state.transfers
+        );
+        assert_eq!(
+            std::fs::read_to_string(local_share.join("hello.txt")).unwrap(),
+            payload
+        );
+
+        state.send(Command::Stop);
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = peer.stop();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
