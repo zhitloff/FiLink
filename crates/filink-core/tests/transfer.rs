@@ -191,6 +191,54 @@ async fn folders_copy_recursively_both_ways() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Folder and file mutations on both sides: create a directory, rename, delete.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_and_peer_mutations() {
+    let base = std::env::temp_dir().join(format!("filink-e2e-mut-{}", Uuid::new_v4()));
+    let a_share = base.join("share-a");
+    let b_share = base.join("share-b");
+    std::fs::create_dir_all(&a_share).unwrap();
+    std::fs::create_dir_all(&b_share).unwrap();
+
+    let a = Core::new(base.join("a")).unwrap();
+    let b = Core::new(base.join("b")).unwrap();
+    a.set_share(a_share.clone(), true).await.unwrap();
+    b.set_share(b_share.clone(), true).await.unwrap();
+    a.set_alias("E2E-MUT-A".into()).await.unwrap();
+    b.set_alias("E2E-MUT-B".into()).await.unwrap();
+    a.start().await.unwrap();
+    b.start().await.unwrap();
+    let b_fp = wait_for_alias(&a, "E2E-MUT-B").await;
+
+    // Local: mkdir, rename, delete.
+    a.make_dir_local("/newdir").await.unwrap();
+    assert!(a_share.join("newdir").is_dir());
+    a.rename_local("/newdir", "/renamed").await.unwrap();
+    assert!(a_share.join("renamed").is_dir());
+    std::fs::write(a_share.join("renamed").join("f.txt"), b"x").unwrap();
+    // A non-empty directory is not removed by a plain delete.
+    assert!(a.delete_local("/renamed").await.is_err());
+    a.delete_local("/renamed/f.txt").await.unwrap();
+    a.delete_local("/renamed").await.unwrap();
+    assert!(!a_share.join("renamed").exists());
+    // Traversal is refused on the local side too.
+    assert!(a.make_dir_local("/../escape").await.is_err());
+
+    // Peer: mkdir, rename, delete on B, driven by A.
+    a.make_dir_peer(&b_fp, "/from-a").await.unwrap();
+    assert!(b_share.join("from-a").is_dir());
+    std::fs::write(b_share.join("from-a").join("f.txt"), b"y").unwrap();
+    a.rename_peer(&b_fp, "/from-a/f.txt", "/from-a/g.txt").await.unwrap();
+    assert!(b_share.join("from-a").join("g.txt").is_file());
+    a.delete_peer(&b_fp, "/from-a/g.txt").await.unwrap();
+    a.delete_peer(&b_fp, "/from-a").await.unwrap();
+    assert!(!b_share.join("from-a").exists());
+
+    a.stop().await;
+    b.stop().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// `allowWrites = false` must block peers, not the local panel: the desktop
 /// still saves a downloaded file into its own shared folder.
 #[tokio::test(flavor = "multi_thread")]

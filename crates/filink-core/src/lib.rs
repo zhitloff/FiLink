@@ -382,6 +382,57 @@ impl Core {
         Ok(client.metadata(path).await?)
     }
 
+    // ----- filesystem mutations -------------------------------------------
+    //
+    // The local panel always writes into its own shared folder; the
+    // `allow_writes` switch only governs what peers may do (see `server_vfs`).
+
+    /// Create a local directory (its parent must exist).
+    pub async fn make_dir_local(&self, path: &str) -> Result<(), CoreError> {
+        let vfs = self.vfs.read().unwrap().clone();
+        Ok(vfs.create_dir(path).await?)
+    }
+
+    /// Rename or move an entry inside the local shared folder.
+    pub async fn rename_local(&self, from: &str, to: &str) -> Result<(), CoreError> {
+        let vfs = self.vfs.read().unwrap().clone();
+        Ok(vfs.rename(from, to).await?)
+    }
+
+    /// Delete a local file, or an empty directory.
+    pub async fn delete_local(&self, path: &str) -> Result<(), CoreError> {
+        let vfs = self.vfs.read().unwrap().clone();
+        Ok(vfs.remove(path).await?)
+    }
+
+    /// Ask a peer to create a directory. Fails with the peer's 403 when its
+    /// shared folder is read-only.
+    pub async fn make_dir_peer(
+        &self,
+        fingerprint: &str,
+        path: &str,
+    ) -> Result<(), CoreError> {
+        let client = self.client_for(fingerprint).await?;
+        Ok(client.create_dir(path).await?)
+    }
+
+    /// Rename or move an entry on a peer.
+    pub async fn rename_peer(
+        &self,
+        fingerprint: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), CoreError> {
+        let client = self.client_for(fingerprint).await?;
+        Ok(client.rename(from, to).await?)
+    }
+
+    /// Delete a file or an empty directory on a peer.
+    pub async fn delete_peer(&self, fingerprint: &str, path: &str) -> Result<(), CoreError> {
+        let client = self.client_for(fingerprint).await?;
+        Ok(client.delete(path).await?)
+    }
+
     /// Copy a remote file or directory into `dest_dir`, a virtual path of the
     /// local VFS (normally the folder the local panel is showing). Directories
     /// are copied recursively; existing names are never overwritten. Returns

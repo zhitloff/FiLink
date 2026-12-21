@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use filink_core::{Config, Core, CoreError, CoreEvent, ServerStatus};
 use filink_discovery::DiscoveredDevice;
-use filink_protocol::{BrowseResponse, DEFAULT_PAGE_SIZE};
+use filink_protocol::{child_path, BrowseResponse, DEFAULT_PAGE_SIZE};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 /// How many UI commands may be queued before back-pressure kicks in.
@@ -27,6 +27,12 @@ pub enum Command {
     /// Replace the shared folder and the peer-write switch (settings dialog).
     SetShare { root: PathBuf, allow_writes: bool },
     Rescan,
+
+    // Filesystem mutations. `fingerprint: None` means the local shared
+    // folder; `Some(fp)` performs the operation on that peer.
+    MakeDir { fingerprint: Option<String>, parent: String, name: String },
+    Rename { fingerprint: Option<String>, from: String, to: String },
+    Delete { fingerprint: Option<String>, path: String },
 }
 
 pub enum Response {
@@ -36,6 +42,9 @@ pub enum Response {
     Remote(Result<BrowseResponse, String>),
     Transfer(Result<String, String>),
     Config(Result<Config, String>),
+    /// Outcome of a [`Command::MakeDir`] / [`Command::Rename`] /
+    /// [`Command::Delete`]; the UI reloads the panes on success.
+    Op(Result<(), String>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -231,6 +240,33 @@ async fn handle(
                 devices: core.devices().await,
             };
             send(resp, Response::Snapshot(Box::new(snapshot)))
+        }
+        Command::MakeDir { fingerprint, parent, name } => {
+            let result = match fingerprint {
+                Some(fp) => {
+                    let path = child_path(&parent, &name);
+                    core.make_dir_peer(&fp, &path).await
+                }
+                None => {
+                    let path = child_path(&parent, &name);
+                    core.make_dir_local(&path).await
+                }
+            };
+            send(resp, Response::Op(result.map_err(|err| err.to_string())))
+        }
+        Command::Rename { fingerprint, from, to } => {
+            let result = match fingerprint {
+                Some(fp) => core.rename_peer(&fp, &from, &to).await,
+                None => core.rename_local(&from, &to).await,
+            };
+            send(resp, Response::Op(result.map_err(|err| err.to_string())))
+        }
+        Command::Delete { fingerprint, path } => {
+            let result = match fingerprint {
+                Some(fp) => core.delete_peer(&fp, &path).await,
+                None => core.delete_local(&path).await,
+            };
+            send(resp, Response::Op(result.map_err(|err| err.to_string())))
         }
     }
 }

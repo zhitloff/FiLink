@@ -89,6 +89,33 @@ enum MobileTab {
     Remote,
 }
 
+/// Which pane a file operation applies to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpSide {
+    Local,
+    Remote,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    MkDir,
+    Rename,
+}
+
+/// A naming dialog in progress: "новая папка" or "переименовать".
+struct Prompt {
+    kind: PromptKind,
+    side: OpSide,
+    /// Directory to create in (`MkDir`) or the entry being renamed (`Rename`).
+    path: String,
+}
+
+/// A pending delete confirmation.
+struct DeleteConfirm {
+    side: OpSide,
+    entry: FileEntry,
+}
+
 struct State {
     ready: bool,
     status: Option<ServerStatus>,
@@ -104,6 +131,10 @@ struct State {
 
     settings_open: bool,
     alias_edit: TextEdit,
+
+    prompt: Option<Prompt>,
+    prompt_edit: TextEdit,
+    confirm_delete: Option<DeleteConfirm>,
 
     /// Set by headless demo scenes: `setup` then skips the network worker.
     demo: bool,
@@ -126,6 +157,9 @@ impl State {
             toast: None,
             settings_open: false,
             alias_edit: TextEdit::default(),
+            prompt: None,
+            prompt_edit: TextEdit::default(),
+            confirm_delete: None,
             demo: false,
             service: None,
             handle: None,
@@ -275,6 +309,124 @@ impl State {
     fn toggle_server(&mut self) {
         let running = self.status.as_ref().is_some_and(|s| s.running);
         self.send(if running { Command::Stop } else { Command::Start });
+    }
+
+    // ----- filesystem mutations (new folder, rename, delete) ----------------
+
+    /// Peer fingerprint for a remote operation, `None` for the local pane.
+    fn side_fingerprint(&self, side: OpSide) -> Option<String> {
+        match side {
+            OpSide::Local => None,
+            OpSide::Remote => self.selected_device.clone(),
+        }
+    }
+
+    fn side_pane(&self, side: OpSide) -> &Pane {
+        match side {
+            OpSide::Local => &self.local,
+            OpSide::Remote => &self.remote,
+        }
+    }
+
+    /// Open the name dialog for a new folder in the pane's current directory.
+    fn open_mkdir(&mut self, side: OpSide) {
+        if side == OpSide::Remote && self.selected_device.is_none() {
+            return;
+        }
+        self.prompt_edit.replace_text("");
+        self.prompt = Some(Prompt {
+            kind: PromptKind::MkDir,
+            side,
+            path: self.side_pane(side).path.clone(),
+        });
+    }
+
+    /// Open the rename dialog for the selected entry.
+    fn open_rename(&mut self, side: OpSide) {
+        let Some(entry) = self.side_pane(side).selected_entry().cloned() else {
+            return;
+        };
+        if side == OpSide::Remote && self.selected_device.is_none() {
+            return;
+        }
+        self.prompt_edit.replace_text(entry.name.clone());
+        self.prompt = Some(Prompt {
+            kind: PromptKind::Rename,
+            side,
+            path: entry.path,
+        });
+    }
+
+    /// Validate the name and send the command for the open dialog.
+    fn submit_prompt(&mut self) {
+        let Some(prompt) = self.prompt.take() else { return };
+        let name = self.prompt_edit.text.trim().to_string();
+        let bad = name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.chars().any(|c| c == '/' || c == '\\' || c == ':' || c.is_control());
+        if bad {
+            self.toast("Недопустимое имя", true);
+            self.prompt = Some(prompt);
+            return;
+        }
+        let fingerprint = self.side_fingerprint(prompt.side);
+        match prompt.kind {
+            PromptKind::MkDir => self.send(Command::MakeDir {
+                fingerprint,
+                parent: prompt.path,
+                name,
+            }),
+            PromptKind::Rename => {
+                let Some(parent) = filink_protocol::parent_of(&prompt.path) else {
+                    return;
+                };
+                let to = filink_protocol::child_path(&parent, &name);
+                if to == prompt.path {
+                    return; // unchanged
+                }
+                self.send(Command::Rename {
+                    fingerprint,
+                    from: prompt.path,
+                    to,
+                });
+            }
+        }
+    }
+
+    /// Ask for confirmation before deleting the selected entry.
+    fn ask_delete(&mut self, side: OpSide) {
+        let Some(entry) = self.side_pane(side).selected_entry().cloned() else {
+            return;
+        };
+        if side == OpSide::Remote && self.selected_device.is_none() {
+            return;
+        }
+        self.confirm_delete = Some(DeleteConfirm { side, entry });
+    }
+
+    fn confirm_delete_now(&mut self) {
+        let Some(confirm) = self.confirm_delete.take() else { return };
+        let fingerprint = self.side_fingerprint(confirm.side);
+        if confirm.side == OpSide::Remote && fingerprint.is_none() {
+            return;
+        }
+        self.send(Command::Delete {
+            fingerprint,
+            path: confirm.entry.path,
+        });
+    }
+
+    /// Re-read both panes after a mutation; the listings are cheap to fetch.
+    fn reload_panes(&mut self) {
+        let local_path = self.local.path.clone();
+        self.local.loading = true;
+        self.send(Command::BrowseLocal { path: local_path });
+        if let Some(fp) = self.selected_device.clone() {
+            let remote_path = self.remote.path.clone();
+            self.remote.loading = true;
+            self.send(Command::BrowsePeer { fingerprint: fp, path: remote_path });
+        }
     }
 
     fn handle_event(&mut self, event: CoreEvent) {
@@ -464,8 +616,28 @@ impl State {
                 }
             }
             Response::Config(Err(err)) => self.toast(err, true),
+            Response::Op(Ok(())) => self.reload_panes(),
+            Response::Op(Err(err)) => self.toast(friendly_error(&err), true),
         }
     }
+}
+
+/// Turn the worker's error strings into something a person can act on.
+fn friendly_error(err: &str) -> String {
+    if err.contains("403") || err.contains("forbidden") || err.contains("permission denied") {
+        return "Устройство запретило изменение: включите «Разрешить запись другим» в его настройках"
+            .to_string();
+    }
+    if err.contains("already exists") {
+        return "Такое имя уже занято".to_string();
+    }
+    if err.contains("not found") {
+        return "Объект уже не существует — список обновлён".to_string();
+    }
+    if err.contains("Directory not empty") || err.contains("directory not empty") {
+        return "Папка не пуста — удалите её содержимое по одному файлу".to_string();
+    }
+    err.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -524,6 +696,14 @@ fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         return false;
     }
     match ev.key {
+        Key::Escape if state.prompt.is_some() => {
+            state.prompt = None;
+            true
+        }
+        Key::Escape if state.confirm_delete.is_some() => {
+            state.confirm_delete = None;
+            true
+        }
         Key::Escape if state.settings_open => {
             state.settings_open = false;
             true
@@ -565,6 +745,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(topbar(s, cx, t, wide))
         .child(body);
 
+    if let Some(prompt) = &s.prompt {
+        root = root.child(prompt_modal(prompt, s, t));
+    }
+    if let Some(confirm) = &s.confirm_delete {
+        root = root.child(delete_modal(confirm, t));
+    }
     if s.settings_open {
         root = root.child(settings_modal(s, t));
     }
@@ -889,90 +1075,160 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
 }
 
 fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
+    let side = if which == Panel::Local { OpSide::Local } else { OpSide::Remote };
     let empty = if which == Panel::Local {
-        "Папка пуста".to_string()
+        "Папка пуста"
     } else if s.selected_device.is_none() {
-        "Выберите устройство в списке выше".to_string()
+        "Выберите устройство в списке выше"
     } else {
-        "Папка пуста".to_string()
+        "Папка пуста"
     };
 
-    if pane.loading && pane.entries.is_empty() {
-        return col()
+    let body: El = if pane.loading && pane.entries.is_empty() {
+        col()
             .key("loading")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .center()
-            .child(text("Загрузка…").font(type_::BODY).color(t.text_secondary));
-    }
-
-    if pane.entries.is_empty() {
-        return col()
+            .child(text("Загрузка…").font(type_::BODY).color(t.text_secondary))
+    } else if pane.entries.is_empty() {
+        col()
             .key("empty")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .px(16.0)
             .center()
-            .child(text(empty).font(type_::BODY).color(t.text_secondary));
-    }
+            .child(text(empty).font(type_::BODY).color(t.text_secondary))
+    } else {
+        let now = now_ms();
+        let mut list = col().key(format!("list-{}", pane.path)).w_full().gap(1.0);
+        for entry in &pane.entries {
+            let selected = pane.selected.as_deref() == Some(entry.path.as_str());
+            let path = entry.path.clone();
+            let row_el = file_row(entry, selected, now, t, which)
+                .on_press(move |s: &mut State| match which {
+                    Panel::Local => {
+                        let entry = s.local.entries.iter().find(|e| e.path == path).cloned();
+                        match entry {
+                            Some(e) if e.kind != EntryKind::Directory => s.local.select(&e.path),
+                            Some(e) => s.activate_local(&e),
+                            None => {}
+                        }
+                    }
+                    Panel::Remote => {
+                        let entry = s.remote.entries.iter().find(|e| e.path == path).cloned();
+                        match entry {
+                            Some(e) if e.kind != EntryKind::Directory => s.remote.select(&e.path),
+                            Some(e) => s.activate_remote(&e),
+                            None => {}
+                        }
+                    }
+                });
+            list = list.child(row_el);
+        }
+        col()
+            .key("scroller")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(list)
+    };
 
-    let now = now_ms();
-    let mut list = col().key(format!("list-{}", pane.path)).w_full().gap(1.0);
-    for entry in &pane.entries {
-        let selected = pane.selected.as_deref() == Some(entry.path.as_str());
-        let path = entry.path.clone();
-        let row_el = file_row(entry, selected, now, t, which)
-            .on_press(move |s: &mut State| match which {
-                Panel::Local => {
-                    let entry = s.local.entries.iter().find(|e| e.path == path).cloned();
-                    match entry {
-                        Some(e) if e.kind != EntryKind::Directory => s.local.select(&e.path),
-                        Some(e) => s.activate_local(&e),
-                        None => {}
-                    }
-                }
-                Panel::Remote => {
-                    let entry = s.remote.entries.iter().find(|e| e.path == path).cloned();
-                    match entry {
-                        Some(e) if e.kind != EntryKind::Directory => s.remote.select(&e.path),
-                        Some(e) => s.activate_remote(&e),
-                        None => {}
-                    }
-                }
-            });
-        list = list.child(row_el);
-    }
+    // Footer: object count on the left, file operations on the right. The
+    // remote pane cannot mutate anything until a device is chosen.
+    let can_mutate = which == Panel::Local || s.selected_device.is_some();
+    let has_selection = pane.selected_entry().is_some();
+    let mkdir = compact_button(
+        if which == Panel::Local { "local-mkdir" } else { "remote-mkdir" },
+        "＋ Папка",
+        false,
+        can_mutate,
+        t,
+    )
+    .on_press(move |s: &mut State| s.open_mkdir(side));
+    let rename = compact_button(
+        if which == Panel::Local { "local-rename" } else { "remote-rename" },
+        "Переименовать",
+        false,
+        can_mutate && has_selection,
+        t,
+    )
+    .on_press(move |s: &mut State| s.open_rename(side));
+    let delete = compact_button(
+        if which == Panel::Local { "local-delete" } else { "remote-delete" },
+        "Удалить",
+        true,
+        can_mutate && has_selection,
+        t,
+    )
+    .on_press(move |s: &mut State| s.ask_delete(side));
 
     let footer = row()
         .w_full()
-        .h(26.0)
-        .px(12.0)
+        .h(34.0)
+        .px(8.0)
+        .gap(2.0)
         .center_y()
         .fill(t.card.alpha(0.6))
         .border(1.0, t.separator)
         .child(
-            text(format!("{} объектов", pane.total))
-                .font(type_::LABEL)
-                .color(t.text_secondary),
-        );
+            el().pl(4.0).child(
+                text(format!("{} объектов", pane.total))
+                    .font(type_::LABEL)
+                    .color(t.text_secondary),
+            ),
+        )
+        .child(spacer().shrink())
+        .child(mkdir)
+        .child(rename)
+        .child(delete);
 
     col()
         .key("viewport")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(
-            col()
-                .key("scroller")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
-        )
+        .child(body)
         .child(footer)
+}
+
+/// A small borderless text button for secondary pane actions.
+fn compact_button(
+    key: &'static str,
+    label: &'static str,
+    danger: bool,
+    enabled: bool,
+    t: Theme,
+) -> El {
+    let ink = if !enabled {
+        t.text_secondary.alpha(0.5)
+    } else if danger {
+        DANGER
+    } else {
+        t.text
+    };
+    let base = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(24.0)
+        .px(8.0)
+        .center()
+        .radius(radius::SM)
+        .hover_fill(t.hover)
+        .press_fill(t.press)
+        .child(text(label).font(type_::LABEL).color(ink));
+    if enabled {
+        base
+    } else {
+        base.disabled(true).opacity(0.6)
+    }
 }
 
 fn file_row(entry: &FileEntry, selected: bool, now_ms: u64, t: Theme, which: Panel) -> El {
@@ -1397,6 +1653,157 @@ fn toggle_switch(
         .child(knob)
 }
 
+// ----- name prompt ("новая папка" / "переименовать") ------------------------
+
+fn prompt_modal(prompt: &Prompt, s: &State, t: Theme) -> El {
+    let (title, ok_label) = match prompt.kind {
+        PromptKind::MkDir => ("Новая папка", "Создать"),
+        PromptKind::Rename => ("Переименовать", "Переименовать"),
+    };
+    let where_text = match prompt.kind {
+        PromptKind::MkDir => format!("в папке {}", prompt.path),
+        PromptKind::Rename => prompt.path.clone(),
+    };
+    let input = text_input(&s.prompt_edit, type_::BODY)
+        .key("prompt-input")
+        .label("Имя")
+        .single_line()
+        .autofocus()
+        .w_full()
+        .h(36.0)
+        .px(10.0)
+        .radius(radius::SM)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .focus_border(ACCENT)
+        .on_edit(|s: &mut State| &mut s.prompt_edit)
+        .on_submit(|s: &mut State, _| s.submit_prompt());
+
+    let dialog = col()
+        .key("prompt-dialog")
+        .role("dialog")
+        .label(title)
+        .w(380.0)
+        .max_w_full()
+        .padding(20.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(12.0, 28.0, t.shadow)
+        .modal_tx(true, |s: &mut State, _| s.prompt = None)
+        .on_escape(|s: &mut State, _| s.prompt = None)
+        .child(
+            text(title)
+                .role("heading")
+                .level(2)
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(where_text)
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary)
+                .truncate(),
+        )
+        .child(input)
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    button("prompt-cancel", "Отмена", false, t)
+                        .on_press(|s: &mut State| s.prompt = None),
+                )
+                .child(
+                    button("prompt-ok", ok_label, true, t)
+                        .default_button()
+                        .on_press(|s: &mut State| s.submit_prompt()),
+                ),
+        );
+
+    el().key("prompt-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+        .child(dialog)
+}
+
+// ----- delete confirmation ---------------------------------------------------
+
+fn delete_modal(confirm: &DeleteConfirm, t: Theme) -> El {
+    let is_dir = confirm.entry.kind == EntryKind::Directory;
+    let detail = if is_dir {
+        "Папка будет удалена, если она пуста."
+    } else {
+        "Файл будет удалён без корзины."
+    };
+    let delete_btn = el()
+        .key("delete-ok")
+        .role("button")
+        .label("Удалить")
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(30.0)
+        .px(12.0)
+        .center()
+        .radius(radius::MD)
+        .fill(DANGER)
+        .hover_fill(DANGER.brightness(1.08))
+        .press_fill(DANGER.brightness(0.92))
+        .on_press(|s: &mut State| s.confirm_delete_now())
+        .child(text("Удалить").font(type_::LABEL).color(Color::WHITE));
+
+    let dialog = col()
+        .key("delete-dialog")
+        .role("dialog")
+        .label("Удалить?")
+        .w(380.0)
+        .max_w_full()
+        .padding(20.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(12.0, 28.0, t.shadow)
+        .modal_tx(true, |s: &mut State, _| s.confirm_delete = None)
+        .on_escape(|s: &mut State, _| s.confirm_delete = None)
+        .child(
+            text("Удалить?")
+                .role("heading")
+                .level(2)
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text(format!("«{}»", confirm.entry.name))
+                .font(type_::BODY)
+                .color(t.text)
+                .wrap(),
+        )
+        .child(text(detail).font(type_::LABEL).color(t.text_secondary).wrap())
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .child(
+                    button("delete-cancel", "Отмена", false, t)
+                        .autofocus()
+                        .on_press(|s: &mut State| s.confirm_delete = None),
+                )
+                .child(delete_btn),
+        );
+
+    el().key("delete-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+        .child(dialog)
+}
+
 fn save_alias(s: &mut State) {
     let alias = s.alias_edit.text.trim().to_string();
     if alias.is_empty() {
@@ -1651,8 +2058,31 @@ fn scene_settings(s: &mut State) {
     open_settings(s);
 }
 
+fn scene_prompt(s: &mut State) {
+    seed_demo(s);
+    s.prompt_edit.replace_text("Отчёты");
+    s.prompt = Some(Prompt {
+        kind: PromptKind::MkDir,
+        side: OpSide::Local,
+        path: "/".into(),
+    });
+}
+
+fn scene_delete(s: &mut State) {
+    seed_demo(s);
+    s.confirm_delete = Some(DeleteConfirm {
+        side: OpSide::Remote,
+        entry: s.remote.entries[1].clone(),
+    });
+}
+
 /// Scene table for `--scene <name>` (headless screenshots).
-const SCENES: &[(&str, fn(&mut State))] = &[("demo", seed_demo), ("settings", scene_settings)];
+const SCENES: &[(&str, fn(&mut State))] = &[
+    ("demo", seed_demo),
+    ("settings", scene_settings),
+    ("prompt", scene_prompt),
+    ("delete", scene_delete),
+];
 
 fn spec() -> AppSpec<State> {
     AppSpec {
@@ -1812,6 +2242,86 @@ mod tests {
             rt.state.toast
         );
         assert!(rt.state.status.as_ref().unwrap().writable);
+    }
+
+    fn click(rt: &mut Runtime<State>, key: &str) {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not found"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn new_folder_prompt_validates_and_closes() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        click(&mut rt, "local-mkdir");
+        let prompt = rt.state.prompt.as_ref().expect("prompt opened");
+        assert!(prompt.kind == PromptKind::MkDir && prompt.side == OpSide::Local);
+        assert_eq!(prompt.path, "/");
+        rt.frame(0.0);
+        assert!(rt.find("prompt-input").is_some());
+
+        // A name with a path separator is rejected and the dialog stays open.
+        rt.state.prompt_edit.replace_text("a/b");
+        click(&mut rt, "prompt-ok");
+        assert!(rt.state.prompt.is_some(), "invalid name must keep the dialog");
+        assert!(
+            rt.state.toast.as_ref().is_some_and(|t| t.error && t.text.contains("Недопустимое")),
+            "toast: {:?}",
+            rt.state.toast
+        );
+
+        // A good name closes the dialog (the command goes to the worker).
+        rt.state.toast = None;
+        rt.state.prompt_edit.replace_text("Отчёты");
+        click(&mut rt, "prompt-ok");
+        assert!(rt.state.prompt.is_none());
+        assert!(rt.state.toast.is_none());
+
+        // Escape closes the dialog without doing anything.
+        click(&mut rt, "local-mkdir");
+        assert!(rt.state.prompt.is_some());
+        rt.key(rune::KeyEvent { key: Key::Escape, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none());
+    }
+
+    #[test]
+    fn rename_prefills_the_current_name() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "local-rename");
+        let prompt = rt.state.prompt.as_ref().expect("rename prompt");
+        assert!(prompt.kind == PromptKind::Rename && prompt.side == OpSide::Local);
+        assert_eq!(prompt.path, "/отчёт.pdf");
+        assert_eq!(rt.state.prompt_edit.text, "отчёт.pdf");
+        click(&mut rt, "prompt-cancel");
+        assert!(rt.state.prompt.is_none());
+    }
+
+    #[test]
+    fn delete_asks_for_confirmation() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "remote-delete");
+        let confirm = rt.state.confirm_delete.as_ref().expect("confirm opened");
+        assert!(confirm.side == OpSide::Remote);
+        assert_eq!(confirm.entry.name, "архив.zip");
+        // Cancelling keeps everything as it was.
+        click(&mut rt, "delete-cancel");
+        assert!(rt.state.confirm_delete.is_none());
+        // Confirming closes the dialog.
+        click(&mut rt, "remote-delete");
+        click(&mut rt, "delete-ok");
+        assert!(rt.state.confirm_delete.is_none());
     }
 
     /// Headless end-to-end check of the UI state against the real Tokio
@@ -1994,6 +2504,86 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(local_share.join("docs").join("nested").join("deep.txt")).unwrap(),
             "deep"
+        );
+
+        // ---- mutations through the same UI entry points ------------------
+
+        // Local: new folder, then delete it through the confirm dialog.
+        state.open_mkdir(OpSide::Local);
+        state.prompt_edit.replace_text("created-by-ui");
+        state.submit_prompt();
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| local_share.join("created-by-ui").is_dir()
+                    && s.local.entries.iter().any(|e| e.name == "created-by-ui"),
+                Duration::from_secs(10),
+            ),
+            "local mkdir should land and refresh the pane, toast: {:?}",
+            state.toast
+        );
+        state.local.selected = Some("/created-by-ui".into());
+        state.ask_delete(OpSide::Local);
+        state.confirm_delete_now();
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |_| !local_share.join("created-by-ui").exists(),
+                Duration::from_secs(10),
+            ),
+            "local delete should remove the folder, toast: {:?}",
+            state.toast
+        );
+
+        // Remote: browse into /docs, rename a file, delete it, make a folder.
+        state.load_remote("/docs");
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| !s.remote.loading
+                    && s.remote.entries.iter().any(|e| e.name == "readme.txt"),
+                Duration::from_secs(10),
+            ),
+            "remote /docs should list readme.txt, toast: {:?}",
+            state.toast
+        );
+        state.remote.selected = Some("/docs/readme.txt".into());
+        state.open_rename(OpSide::Remote);
+        state.prompt_edit.replace_text("guide.txt");
+        state.submit_prompt();
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| peer_share.join("docs").join("guide.txt").is_file()
+                    && s.remote.entries.iter().any(|e| e.name == "guide.txt"),
+                Duration::from_secs(10),
+            ),
+            "remote rename should land on the peer and refresh the pane, toast: {:?}",
+            state.toast
+        );
+        state.remote.selected = Some("/docs/guide.txt".into());
+        state.ask_delete(OpSide::Remote);
+        state.confirm_delete_now();
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |_| !peer_share.join("docs").join("guide.txt").exists(),
+                Duration::from_secs(10),
+            ),
+            "remote delete should remove the file, toast: {:?}",
+            state.toast
+        );
+        state.open_mkdir(OpSide::Remote);
+        state.prompt_edit.replace_text("from-ui");
+        state.submit_prompt();
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |_| peer_share.join("docs").join("from-ui").is_dir(),
+                Duration::from_secs(10),
+            ),
+            "remote mkdir should create the folder on the peer, toast: {:?}",
+            state.toast
         );
 
         state.send(Command::Stop);
