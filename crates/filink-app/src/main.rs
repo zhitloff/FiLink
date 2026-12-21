@@ -49,6 +49,14 @@ impl TransferStatus {
     }
 }
 
+/// What is needed to start the same transfer again (after a failure or a
+/// cancellation). Retrying resumes from the staging part left behind.
+#[derive(Clone, Debug)]
+enum Retry {
+    Download { fingerprint: String, remote_path: String, dest_dir: String },
+    Upload { fingerprint: String, local_path: String, remote_dir: String },
+}
+
 #[derive(Clone, Debug)]
 struct Transfer {
     id: String,
@@ -57,6 +65,7 @@ struct Transfer {
     done: u64,
     total: u64,
     status: TransferStatus,
+    retry: Option<Retry>,
 }
 
 #[derive(Clone, Debug)]
@@ -294,7 +303,7 @@ impl State {
     }
 
     /// Register a new transfer as queued and return its id.
-    fn queue_transfer(&mut self, direction: Direction, path: &str) -> String {
+    fn queue_transfer(&mut self, direction: Direction, path: &str, retry: Option<Retry>) -> String {
         let id = self.next_transfer_id();
         self.transfers.insert(
             0,
@@ -305,6 +314,7 @@ impl State {
                 done: 0,
                 total: 0,
                 status: TransferStatus::Queued,
+                retry,
             },
         );
         self.transfers.truncate(20);
@@ -319,12 +329,18 @@ impl State {
         let Some(entry) = self.remote.selected_entry().cloned() else {
             return;
         };
-        let id = self.queue_transfer(Direction::Download, &entry.path);
+        let dest_dir = self.local.path.clone();
+        let retry = Retry::Download {
+            fingerprint: fp.clone(),
+            remote_path: entry.path.clone(),
+            dest_dir: dest_dir.clone(),
+        };
+        let id = self.queue_transfer(Direction::Download, &entry.path, Some(retry));
         self.send(Command::Download {
             id,
             fingerprint: fp,
             remote_path: entry.path,
-            dest_dir: self.local.path.clone(),
+            dest_dir,
         });
     }
 
@@ -337,18 +353,46 @@ impl State {
             self.toast("Выберите файл или папку в локальной панели", true);
             return;
         };
-        let id = self.queue_transfer(Direction::Upload, &entry.path);
+        let remote_dir = self.remote.path.clone();
+        let retry = Retry::Upload {
+            fingerprint: fp.clone(),
+            local_path: entry.path.clone(),
+            remote_dir: remote_dir.clone(),
+        };
+        let id = self.queue_transfer(Direction::Upload, &entry.path, Some(retry));
         self.send(Command::Upload {
             id,
             fingerprint: fp,
             local_path: entry.path,
-            remote_dir: self.remote.path.clone(),
+            remote_dir,
         });
     }
 
     /// Ask the worker to cancel a queued or running transfer.
     fn cancel_transfer(&mut self, id: &str) {
         self.send(Command::Cancel { id: id.to_string() });
+    }
+
+    /// Start a failed or cancelled transfer again as a fresh queue entry.
+    /// The core picks up the staging part left by the previous attempt, so a
+    /// file continues from the bytes it already has.
+    fn retry_transfer(&mut self, id: &str) {
+        let Some(transfer) = self.transfers.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let Some(retry) = transfer.retry.clone() else {
+            return;
+        };
+        match retry.clone() {
+            Retry::Download { fingerprint, remote_path, dest_dir } => {
+                let new_id = self.queue_transfer(Direction::Download, &remote_path, Some(retry));
+                self.send(Command::Download { id: new_id, fingerprint, remote_path, dest_dir });
+            }
+            Retry::Upload { fingerprint, local_path, remote_dir } => {
+                let new_id = self.queue_transfer(Direction::Upload, &local_path, Some(retry));
+                self.send(Command::Upload { id: new_id, fingerprint, local_path, remote_dir });
+            }
+        }
     }
 
     fn toggle_server(&mut self) {
@@ -518,6 +562,7 @@ impl State {
                             done,
                             total,
                             status: TransferStatus::Active,
+                            retry: None,
                         },
                     );
                     self.transfers.truncate(20);
@@ -557,6 +602,7 @@ impl State {
                     done: 0,
                     total: 0,
                     status: TransferStatus::Done,
+                    retry: None,
                 },
             );
             self.transfers.truncate(20);
@@ -605,6 +651,7 @@ impl State {
                     done: 0,
                     total: 0,
                     status: TransferStatus::Failed(error.clone()),
+                    retry: None,
                 },
             );
             self.transfers.truncate(20);
@@ -633,6 +680,7 @@ impl State {
                     done: 0,
                     total: 0,
                     status: TransferStatus::Cancelled,
+                    retry: None,
                 },
             );
             self.transfers.truncate(20);
@@ -1578,6 +1626,30 @@ fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
                     ),
             );
         }
+        if matches!(tr.status, TransferStatus::Failed(_) | TransferStatus::Cancelled)
+            && tr.retry.is_some()
+        {
+            // "↻" starts the transfer again; the core resumes from the part
+            // left by the previous attempt, if there is one.
+            let id = tr.id.clone();
+            item = item.child(
+                el()
+                    .key(format!("retry-{}", tr.id))
+                    .role("button")
+                    .label(format!("Повторить передачу {name}"))
+                    .help("Повторить (докачать)")
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .size(22.0, 22.0)
+                    .center()
+                    .radius(radius::SM)
+                    .hover_fill(t.hover)
+                    .press_fill(t.press)
+                    .on_press(move |s: &mut State| s.retry_transfer(&id))
+                    .child(icon_retry(t.text_secondary)),
+            );
+        }
         bar = bar.child(item);
     }
     bar
@@ -2096,6 +2168,11 @@ fn icon_arrow_up(color: Color) -> El {
     stroke_icon("M8 13V3M4 7l4-4 4 4", 16.0, color)
 }
 
+/// Circular arrow: retry / resume.
+fn icon_retry(color: Color) -> El {
+    stroke_icon("M13 8a5 5 0 1 1-1.46-3.54M13 3v2.5h-2.5", 14.0, color)
+}
+
 fn icon_folder(color: Color) -> El {
     let shape = Shape::new()
         .view_box(16.0, 16.0)
@@ -2190,6 +2267,7 @@ fn seed_demo(s: &mut State) {
             done: 23_400_000,
             total: 52_000_000,
             status: TransferStatus::Active,
+            retry: None,
         },
         Transfer {
             id: "t2".into(),
@@ -2198,6 +2276,7 @@ fn seed_demo(s: &mut State) {
             done: 0,
             total: 0,
             status: TransferStatus::Queued,
+            retry: None,
         },
         Transfer {
             id: "t3".into(),
@@ -2206,6 +2285,7 @@ fn seed_demo(s: &mut State) {
             done: 2_400_000,
             total: 2_400_000,
             status: TransferStatus::Done,
+            retry: None,
         },
         Transfer {
             id: "t4".into(),
@@ -2214,6 +2294,11 @@ fn seed_demo(s: &mut State) {
             done: 400,
             total: 900,
             status: TransferStatus::Cancelled,
+            retry: Some(Retry::Download {
+                fingerprint: "a".into(),
+                remote_path: "/письмо.txt".into(),
+                dest_dir: "/".into(),
+            }),
         },
     ];
 }
@@ -2496,11 +2581,20 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
         // Active (t1) and queued (t2) transfers can be cancelled; finished
-        // (t3, t4) ones cannot.
+        // (t3, t4) ones cannot. The cancelled demo transfer (t4) offers retry.
         assert!(rt.find("cancel-t1").is_some());
         assert!(rt.find("cancel-t2").is_some());
         assert!(rt.find("cancel-t3").is_none());
         assert!(rt.find("cancel-t4").is_none());
+        assert!(rt.find("retry-t4").is_some());
+        assert!(rt.find("retry-t3").is_none());
+        assert!(rt.find("retry-t1").is_none());
+        // Clicking retry queues a fresh attempt at the front.
+        click(&mut rt, "retry-t4");
+        assert_eq!(rt.state.transfers.len(), 5);
+        assert_eq!(rt.state.transfers[0].status, TransferStatus::Queued);
+        assert!(rt.state.transfers[0].id != "t4");
+        assert_eq!(rt.state.transfers[0].path, "/письмо.txt");
     }
 
     #[test]
@@ -2517,7 +2611,7 @@ mod tests {
 
         // Event path: queued -> active (progress) -> done (event), then the
         // duplicate worker response must not refresh the pane or toast again.
-        let id = state.queue_transfer(Direction::Download, "/f.bin");
+        let id = state.queue_transfer(Direction::Download, "/f.bin", None);
         assert_eq!(state.transfers[0].status, TransferStatus::Queued);
         state.handle_event(CoreEvent::TransferProgress {
             id: id.clone(),
@@ -2547,7 +2641,7 @@ mod tests {
 
         // Response-only cancel: the task was cancelled while still queued and
         // never emitted a core event.
-        let id = state.queue_transfer(Direction::Upload, "/queued.bin");
+        let id = state.queue_transfer(Direction::Upload, "/queued.bin", None);
         state.handle_response(Response::Transfer {
             id,
             outcome: TransferOutcome::Cancelled,
@@ -2556,7 +2650,7 @@ mod tests {
         assert!(state.toast.is_none(), "cancelling is not an error toast");
 
         // Event cancel, then a duplicate response cancel: stays cancelled.
-        let id = state.queue_transfer(Direction::Download, "/slow.bin");
+        let id = state.queue_transfer(Direction::Download, "/slow.bin", None);
         state.handle_event(CoreEvent::TransferCancelled {
             id: id.clone(),
             direction: Direction::Download,
@@ -2571,7 +2665,7 @@ mod tests {
 
         // Response-only failure (e.g. the time limit) marks the transfer failed
         // and tells the user once.
-        let id = state.queue_transfer(Direction::Download, "/stuck.bin");
+        let id = state.queue_transfer(Direction::Download, "/stuck.bin", None);
         state.handle_response(Response::Transfer {
             id,
             outcome: TransferOutcome::Failed("время вышло".into()),
@@ -2910,6 +3004,42 @@ mod tests {
             wait_until(&mut state, &mut |s| !s.local.loading, Duration::from_secs(5)),
             "browse after cancel should answer"
         );
+
+        // Retry the cancelled transfer: the worker resumes from the staging
+        // part it kept and the full 48-MB file lands in the local share.
+        state.retry_transfer(&blob_id);
+        let retry = state.transfers[0].clone();
+        assert_eq!(retry.status, TransferStatus::Queued);
+        assert_ne!(retry.id, blob_id);
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| s
+                    .transfers
+                    .iter()
+                    .any(|t| t.id == retry.id && t.status == TransferStatus::Done),
+                Duration::from_secs(30),
+            ),
+            "retried download should finish, transfers: {:?}",
+            state.transfers
+        );
+        let blob = std::fs::read(local_share.join("blob.bin")).unwrap();
+        assert_eq!(blob.len(), 48 * 1024 * 1024);
+        assert!(blob[..4096].iter().all(|b| *b == 7));
+        assert!(blob[blob.len() - 4096..].iter().all(|b| *b == 7));
+        // The refreshed local listing shows the finished file and never the
+        // staging folder; the old cancelled entry is kept in the strip.
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| !s.local.loading && s.local.entries.iter().any(|e| e.name == "blob.bin"),
+                Duration::from_secs(5),
+            ),
+            "refreshed local listing with blob.bin expected"
+        );
+        let listing = state.local.entries.iter().all(|e| e.name != ".filink-parts");
+        assert!(listing, "staging folder must not be listed");
+        assert!(state.transfers.iter().any(|t| t.id == blob_id && t.status == TransferStatus::Cancelled));
 
         state.send(Command::Stop);
         std::thread::sleep(Duration::from_millis(200));

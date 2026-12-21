@@ -19,6 +19,7 @@ use filink_protocol::{
 use filink_server::Server;
 use filink_vfs::{LocalVfs, ReadOnlyVfs, Vfs, VfsError};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncSeekExt;
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -539,29 +540,18 @@ impl Core {
 
         let vfs = self.vfs.read().unwrap().clone();
         let dest_dir = normalize_virtual_path(dest_dir)?;
-        let name = local_file_name(&entry.name);
-        let dest = unique_virtual_path(vfs.as_ref(), &dest_dir, &name).await?;
 
         if entry.kind == EntryKind::Directory {
+            let name = local_file_name(&entry.name);
+            let dest = unique_virtual_path(vfs.as_ref(), &dest_dir, &name).await?;
             vfs.create_dir(&dest).await?;
-            download_tree(&client, vfs.as_ref(), remote_path, &dest, progress, cancel).await?;
+            download_tree(&client, vfs.as_ref(), fingerprint, remote_path, &dest, progress, cancel)
+                .await?;
             return Ok(dest);
         }
 
-        let writer = vfs.open_write(&dest, 0).await?;
-        let downloaded = match cancel {
-            Some(cancel) => client.download_to_cancellable(remote_path, writer, progress, cancel).await,
-            None => client.download_to(remote_path, writer, progress).await,
-        };
-        match downloaded {
-            Ok(_) => Ok(dest),
-            Err(err) => {
-                // A failed/stopped download leaves a half-written file; remove
-                // it so "copy" never appears to have produced a broken file.
-                let _ = vfs.remove(&dest).await;
-                Err(err.into())
-            }
-        }
+        download_one_file(&client, vfs.as_ref(), fingerprint, &entry, &dest_dir, progress, cancel)
+            .await
     }
 
     /// Upload a file or directory from the local VFS into a directory on the
@@ -653,22 +643,37 @@ impl Core {
             return Ok(dest);
         }
 
-        let reader = vfs.open_read(local_path).await?;
-        let remote_path = child_path(&remote_dir, &name);
-
-        match cancel {
-            Some(cancel) => {
-                client
-                    .upload_reader_cancellable(reader, entry.size, &remote_path, progress, cancel)
-                    .await?;
+        // Single file: upload into a resumable staging part on the peer, then
+        // move it into place under a unique final name.
+        ensure_remote_parts_dir(&client).await?;
+        let part = upload_part_path(
+            &self.identity.fingerprint,
+            local_path,
+            entry.size,
+            entry.modified,
+            &remote_dir,
+            &name,
+        );
+        let have = match client.metadata(&part).await {
+            Ok(found) => found.size,
+            Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => 0,
+            Err(err) => return Err(err.into()),
+        };
+        let complete_part = have > 0 && have == entry.size;
+        if !complete_part {
+            let start = if have > 0 && have < entry.size { have } else { 0 };
+            let mut reader = vfs.open_read(local_path).await?;
+            if start > 0 {
+                reader.seek(std::io::SeekFrom::Start(start)).await?;
             }
-            None => {
-                client
-                    .upload_reader(reader, entry.size, &remote_path, progress)
-                    .await?;
-            }
+            let cancel = cancel.cloned().unwrap_or_default();
+            client
+                .upload_reader_cancellable_from(reader, entry.size, &part, start, progress, &cancel)
+                .await?;
         }
-        Ok(remote_path)
+        let dest = unique_remote_path(&client, &remote_dir, &name).await?;
+        client.rename(&part, &dest).await?;
+        Ok(dest)
     }
 
     /// Pick a client for `fingerprint`. Multi-homed peers advertise one
@@ -862,12 +867,132 @@ async fn local_entries(vfs: &dyn Vfs, path: &str) -> Result<Vec<FileEntry>, Core
     Ok(entries)
 }
 
+/// Root-level folder inside a shared root holding resumable transfer parts.
+/// `LocalVfs` hides every `.filink-*` name from listings and peers.
+const PARTS_DIR: &str = "/.filink-parts";
+const PARTS_PREFIX: &str = "/.filink-parts/";
+
+/// Stable 64-bit FNV-1a over a list of strings (with a separator so
+/// `["ab", "c"]` and `["a", "bc"]` differ). Used only for staging file names.
+fn fnv1a64(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Where an interrupted download of `remote_path` into `dest_dir` keeps its
+/// bytes. The remote size and modification time are part of the name, so a
+/// file that changed on the peer never resumes from stale bytes.
+fn download_part_path(
+    fingerprint: &str,
+    remote_path: &str,
+    dest_dir: &str,
+    size: u64,
+    modified: Option<u64>,
+) -> String {
+    let size = size.to_string();
+    let modified = modified.map(|m| m.to_string()).unwrap_or_default();
+    let hash = fnv1a64(&["dl", fingerprint, remote_path, dest_dir, &size, &modified]);
+    format!("{PARTS_PREFIX}dl-{hash:016x}.part")
+}
+
+/// Where an interrupted upload of a local file keeps its bytes on the peer.
+/// The sender's identity, local path, size and mtime make the name unique to
+/// this file and this version of it.
+fn upload_part_path(
+    own_fingerprint: &str,
+    local_path: &str,
+    size: u64,
+    modified: Option<u64>,
+    remote_dir: &str,
+    name: &str,
+) -> String {
+    let size = size.to_string();
+    let modified = modified.map(|m| m.to_string()).unwrap_or_default();
+    let hash = fnv1a64(&["up", own_fingerprint, local_path, &size, &modified, remote_dir, name]);
+    format!("{PARTS_PREFIX}up-{hash:016x}.part")
+}
+
+async fn ensure_local_parts_dir(vfs: &dyn Vfs) -> Result<(), CoreError> {
+    match vfs.create_dir(PARTS_DIR).await {
+        Ok(()) | Err(VfsError::AlreadyExists) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+async fn ensure_remote_parts_dir(client: &PeerClient) -> Result<(), CoreError> {
+    match client.create_dir(PARTS_DIR).await {
+        Ok(()) => Ok(()),
+        // 409: the staging folder already exists on the peer.
+        Err(ClientError::Api { status, .. }) if status.as_u16() == 409 => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Download one remote file into `dest_dir` through its staging part. Bytes
+/// left by an earlier attempt are kept: the tail is fetched with a `Range`
+/// request and appended, then the complete part is moved to its final name.
+/// A peer that ignores `Range` simply makes the download start over.
+async fn download_one_file(
+    client: &PeerClient,
+    vfs: &dyn Vfs,
+    fingerprint: &str,
+    entry: &FileEntry,
+    dest_dir: &str,
+    progress: Option<ProgressFn>,
+    cancel: Option<&Cancel>,
+) -> Result<String, CoreError> {
+    ensure_local_parts_dir(vfs).await?;
+    let part = download_part_path(fingerprint, &entry.path, dest_dir, entry.size, entry.modified);
+    let have = match vfs.metadata(&part).await {
+        Ok(found) => found.size,
+        Err(VfsError::NotFound) => 0,
+        Err(err) => return Err(err.into()),
+    };
+    let mut start = if have > 0 && have < entry.size { have } else { 0 };
+    // A previous attempt may have received every byte but stopped before the
+    // final move; `have == entry.size` skips the network entirely.
+    let complete = have > 0 && have == entry.size;
+    if !complete {
+        loop {
+            if cancel.is_some_and(Cancel::is_cancelled) {
+                return Err(ClientError::Cancelled.into());
+            }
+            let writer = vfs.open_write(&part, start).await?;
+            let cancel = cancel.cloned().unwrap_or_default();
+            let result = client
+                .download_to_range(&entry.path, writer, start, Some(entry.size), progress.clone(), &cancel)
+                .await;
+            match result {
+                Ok(_) => break,
+                Err(ClientError::RangeNotSupported) if start > 0 => {
+                    // The peer ignored the range: truncate the part and start over.
+                    start = 0;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    let name = local_file_name(&entry.name);
+    let dest = unique_virtual_path(vfs, dest_dir, &name).await?;
+    vfs.rename(&part, &dest).await?;
+    Ok(dest)
+}
+
 /// Copy the contents of `remote_dir` into the already-created `local_dir`.
-/// Never overwrites: colliding names get a ` (n)` suffix. Cancellation is
-/// checked between entries and inside the current file's stream.
+/// Never overwrites: colliding names get a ` (n)` suffix. Each file goes
+/// through its own staging part, so an interrupted folder copy resumes as well.
 async fn download_tree(
     client: &PeerClient,
     vfs: &dyn Vfs,
+    fingerprint: &str,
     remote_dir: &str,
     local_dir: &str,
     progress: Option<ProgressFn>,
@@ -880,27 +1005,15 @@ async fn download_tree(
             if cancel.is_some_and(Cancel::is_cancelled) {
                 return Err(ClientError::Cancelled.into());
             }
-            let name = local_file_name(&entry.name);
-            let dest = unique_virtual_path(vfs, &local_dir, &name).await?;
             if entry.kind == EntryKind::Directory {
+                let name = local_file_name(&entry.name);
+                let dest = unique_virtual_path(vfs, &local_dir, &name).await?;
                 vfs.create_dir(&dest).await?;
                 queue.push_back((entry.path, dest));
                 continue;
             }
-            let writer = vfs.open_write(&dest, 0).await?;
-            let downloaded = match cancel {
-                Some(cancel) => {
-                    client
-                        .download_to_cancellable(&entry.path, writer, progress.clone(), cancel)
-                        .await
-                }
-                None => client.download_to(&entry.path, writer, progress.clone()).await,
-            };
-            if let Err(err) = downloaded {
-                // Same rule as a single file: never leave a broken copy behind.
-                let _ = vfs.remove(&dest).await;
-                return Err(err.into());
-            }
+            download_one_file(client, vfs, fingerprint, &entry, &local_dir, progress.clone(), cancel)
+                .await?;
         }
     }
     Ok(())
@@ -1056,5 +1169,107 @@ mod tests {
         assert!(!core.identity.fingerprint.is_empty());
         assert!(core.config().shared_root.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn wait_for_peer(core: &Core, alias: &str) -> String {
+        for _ in 0..150 {
+            if let Some(device) = core
+                .devices()
+                .await
+                .into_iter()
+                .find(|device| device.info.alias == alias)
+            {
+                return device.info.fingerprint;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("peer {alias} was not discovered");
+    }
+
+    /// Half a file already sits in the staging part (as after an interrupted
+    /// transfer): a plain download/upload fetches only the tail with
+    /// `Range`/`offset`, the result equals the full source byte for byte, and
+    /// the part is moved into place. The staging folder is never listed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_transfers_resume_from_the_staging_part() {
+        let base = std::env::temp_dir().join(format!("filink-resume-{}", Uuid::new_v4()));
+        let a_share = base.join("a-share");
+        let b_share = base.join("b-share");
+        std::fs::create_dir_all(&a_share).unwrap();
+        std::fs::create_dir_all(&b_share).unwrap();
+
+        let a = Core::new(base.join("a")).unwrap();
+        let b = Core::new(base.join("b")).unwrap();
+        a.set_share(a_share.clone(), true).await.unwrap();
+        b.set_share(b_share.clone(), true).await.unwrap();
+        a.set_alias("RESUME-A".into()).await.unwrap();
+        b.set_alias("RESUME-B".into()).await.unwrap();
+
+        let download_payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(b_share.join("video.bin"), &download_payload).unwrap();
+        let upload_payload: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
+        std::fs::write(a_share.join("photo.raw"), &upload_payload).unwrap();
+
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let b_fp = wait_for_peer(&a, "RESUME-B").await;
+
+        // ---- download resume --------------------------------------------
+        let remote = a.stat_peer(&b_fp, "/video.bin").await.unwrap();
+        let part = download_part_path(&b_fp, "/video.bin", "/", remote.size, remote.modified);
+        let part_file = a_share.join(".filink-parts").join(file_name_of(&part));
+        std::fs::create_dir_all(part_file.parent().unwrap()).unwrap();
+        std::fs::write(&part_file, &download_payload[..123_456]).unwrap();
+
+        let dest = a.download(&b_fp, "/video.bin", "/").await.unwrap();
+        assert_eq!(dest, "/video.bin");
+        assert_eq!(
+            std::fs::read(a_share.join("video.bin")).unwrap(),
+            download_payload,
+            "the tail must come from the peer via Range, the head from the part"
+        );
+        assert!(!part_file.exists(), "the part is moved, not copied");
+
+        // The staging folder is hidden from listings.
+        let listing = a.browse_local("/", 0, 100).await.unwrap();
+        assert!(listing.entries.iter().all(|entry| entry.name != ".filink-parts"));
+        assert!(listing.entries.iter().any(|entry| entry.name == "video.bin"));
+
+        // ---- upload resume ------------------------------------------------
+        let local = a
+            .browse_local("/", 0, 100)
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == "photo.raw")
+            .unwrap();
+        let peer_part = upload_part_path(
+            &a.device_info().fingerprint,
+            "/photo.raw",
+            local.size,
+            local.modified,
+            "/",
+            "photo.raw",
+        );
+        let peer_part_file = b_share.join(".filink-parts").join(file_name_of(&peer_part));
+        std::fs::create_dir_all(peer_part_file.parent().unwrap()).unwrap();
+        std::fs::write(&peer_part_file, &upload_payload[..77_777]).unwrap();
+
+        let remote_dest = a.upload(&b_fp, "/photo.raw", "/").await.unwrap();
+        assert_eq!(remote_dest, "/photo.raw");
+        assert_eq!(
+            std::fs::read(b_share.join("photo.raw")).unwrap(),
+            upload_payload,
+            "the peer must keep the seeded head and receive only the tail"
+        );
+        assert!(!peer_part_file.exists(), "the part is renamed into place");
+        // Neither side lists the staging folder.
+        let peer_listing = a.browse_peer(&b_fp, "/", 0, 100).await.unwrap();
+        assert!(peer_listing.entries.iter().all(|entry| entry.name != ".filink-parts"));
+
+        a.stop().await;
+        b.stop().await;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

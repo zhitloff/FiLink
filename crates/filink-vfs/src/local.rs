@@ -175,6 +175,11 @@ impl Vfs for LocalVfs {
         let mut reader = tokio::fs::read_dir(&dir).await.map_err(map_io)?;
         while let Some(entry) = reader.next_entry().await.map_err(map_io)? {
             let name = entry.file_name().to_string_lossy().to_string();
+            // `.filink-*` is reserved for internal staging (resumable transfer
+            // parts); it is never shown in listings or shared with peers.
+            if name.starts_with(".filink-") {
+                continue;
+            }
             let file_type = entry.file_type().await.map_err(map_io)?;
             let metadata = entry.metadata().await;
             let kind = if file_type.is_symlink() {

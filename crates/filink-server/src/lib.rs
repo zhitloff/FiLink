@@ -247,15 +247,21 @@ async fn upload(
     drop(writer);
     if let Some(err) = failure {
         // An interrupted upload (dropped connection, cancelled transfer) must
-        // not leave a half-written file on the peer. A resumed upload
-        // (`offset > 0`) keeps what it had appended to the existing file.
-        if query.offset == 0 {
+        // not leave a half-written *final* file on the peer. Staging files in
+        // `.filink-parts/` are kept so the next attempt can resume from them,
+        // and a resumed upload (`offset > 0`) appends to an existing file on
+        // purpose.
+        if query.offset == 0 && !query.path.starts_with(PARTS_PREFIX) {
             let _ = service.vfs.remove(&query.path).await;
         }
         return Err(err);
     }
     Ok(Json(UploadResult { written }))
 }
+
+/// Receiver-side counterpart of the sender's `.filink-parts/` staging folder.
+/// Uploads that land here are resumable partial files, not final ones.
+pub const PARTS_PREFIX: &str = "/.filink-parts/";
 
 async fn mkdir(
     State(service): State<Service>,

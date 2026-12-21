@@ -70,6 +70,10 @@ pub enum ClientError {
     Stalled,
     #[error("transfer cancelled")]
     Cancelled,
+    /// The peer did not honour a `Range` request (answered 200 instead of 206,
+    /// or with a different start offset): the caller must restart from byte 0.
+    #[error("peer does not support resuming at this offset")]
+    RangeNotSupported,
     #[error("peer returned {status}: {message}")]
     Api {
         status: StatusCode,
@@ -227,7 +231,34 @@ impl PeerClient {
     pub async fn download_to_cancellable<W>(
         &self,
         remote_path: &str,
+        writer: W,
+        progress: Option<ProgressFn>,
+        cancel: &Cancel,
+    ) -> Result<u64, ClientError>
+    where
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        self.download_to_range(remote_path, writer, 0, None, progress, cancel)
+            .await
+    }
+
+    /// Download into `writer`, starting at byte `start` of the remote file.
+    ///
+    /// With `start > 0` the request carries `Range: bytes=start-` and the
+    /// peer must answer `206 Partial Content` for the same offset; if it
+    /// ignores the range (200) or answers a different range, nothing is
+    /// written and [`ClientError::RangeNotSupported`] is returned so the
+    /// caller can truncate and restart from zero. `total` is the full file
+    /// size when known (used for progress when the peer omits the total in
+    /// `Content-Range`).
+    ///
+    /// Returns the number of bytes written by this call.
+    pub async fn download_to_range<W>(
+        &self,
+        remote_path: &str,
         mut writer: W,
+        start: u64,
+        total: Option<u64>,
         progress: Option<ProgressFn>,
         cancel: &Cancel,
     ) -> Result<u64, ClientError>
@@ -237,16 +268,46 @@ impl PeerClient {
         if cancel.is_cancelled() {
             return Err(ClientError::Cancelled);
         }
+        let mut request = self.http.get(self.url("/download")).query(&[("path", remote_path)]);
+        if start > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={start}-"));
+        }
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ClientError::Cancelled),
-            response = self.http.get(self.url("/download")).query(&[("path", remote_path)]).send() => response?,
+            response = request.send() => response?,
         };
+        // A peer that cannot satisfy the range answers 416; restart from zero.
+        if start > 0 && response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            return Err(ClientError::RangeNotSupported);
+        }
         let response = ensure_ok(response).await?;
-        let total = response.content_length().unwrap_or(0);
+
+        let mut total = total;
+        if start > 0 {
+            if response.status() != StatusCode::PARTIAL_CONTENT {
+                return Err(ClientError::RangeNotSupported);
+            }
+            let header = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range);
+            match header {
+                Some((first, Some(full))) if first == start => total = Some(full),
+                Some((first, None)) if first == start => {}
+                _ => return Err(ClientError::RangeNotSupported),
+            }
+            if total.is_none() {
+                total = response.content_length().map(|len| start + len);
+            }
+        } else if total.is_none() {
+            total = response.content_length();
+        }
+        let total = total.unwrap_or(0);
 
         let mut stream = response.bytes_stream();
-        let mut done = 0u64;
+        let mut done = start;
         loop {
             let next = tokio::select! {
                 biased;
@@ -265,7 +326,7 @@ impl PeerClient {
             }
         }
         writer.flush().await?;
-        Ok(done)
+        Ok(done - start)
     }
 
     /// Stream a local file to `remote_path`. Returns the number of bytes sent.
@@ -309,13 +370,34 @@ impl PeerClient {
     where
         R: tokio::io::AsyncRead + Send + Unpin + 'static,
     {
+        self.upload_reader_cancellable_from(reader, size, remote_path, 0, progress, cancel)
+            .await
+    }
+
+    /// [`PeerClient::upload_reader_cancellable`] that resumes an interrupted
+    /// upload: the reader must already be positioned at byte `offset`, the
+    /// request carries `?offset=<offset>` and the peer appends from there
+    /// into the existing remote file. `size` is the full file size (progress
+    /// is reported as `offset + bytes sent` out of `size`).
+    pub async fn upload_reader_cancellable_from<R>(
+        &self,
+        reader: R,
+        size: u64,
+        remote_path: &str,
+        offset: u64,
+        progress: Option<ProgressFn>,
+        cancel: &Cancel,
+    ) -> Result<u64, ClientError>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    {
         if cancel.is_cancelled() {
             return Err(ClientError::Cancelled);
         }
         let total = size;
 
         let stream_cancel = cancel.clone();
-        let stream = try_unfold((reader, 0u64), move |(mut reader, sent)| {
+        let stream = try_unfold((reader, offset), move |(mut reader, sent)| {
             let progress = progress.clone();
             let cancel = stream_cancel.clone();
             async move {
@@ -339,12 +421,11 @@ impl PeerClient {
             }
         });
 
-        let request = self
-            .http
-            .put(self.url("/upload"))
-            .query(&[("path", remote_path)])
-            .body(reqwest::Body::wrap_stream(stream))
-            .send();
+        let mut request = self.http.put(self.url("/upload")).query(&[("path", remote_path)]);
+        if offset > 0 {
+            request = request.query(&[("offset", offset)]);
+        }
+        let request = request.body(reqwest::Body::wrap_stream(stream)).send();
         let response = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ClientError::Cancelled),
@@ -353,6 +434,19 @@ impl PeerClient {
         let result: UploadResult = into_json(response).await?;
         Ok(result.written)
     }
+}
+
+/// `Content-Range: bytes <first>-<last>/<total|*>` → `(first, total)`.
+fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let spec = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = spec.split_once('/')?;
+    let (first, _last) = range.split_once('-')?;
+    let first: u64 = first.trim().parse().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        number => Some(number.parse().ok()?),
+    };
+    Some((first, total))
 }
 
 async fn ensure_ok(response: reqwest::Response) -> Result<reqwest::Response, ClientError> {
