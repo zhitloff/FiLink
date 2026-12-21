@@ -475,7 +475,16 @@ pub fn now_ms() -> u64 {
 }
 
 /// Directory used for `config.json` / `identity.json`.
+///
+/// `FILINK_CONFIG_DIR` overrides the per-user default — handy for running a
+/// second instance on the same PC (its own identity and shared folder) to
+/// test discovery and transfers against yourself.
 pub fn default_config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("FILINK_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
     directories::ProjectDirs::from("dev", "filink", "FiLink")
         .map(|dirs| dirs.config_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(".filink"))
