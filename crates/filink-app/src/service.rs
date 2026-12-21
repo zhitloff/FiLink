@@ -4,25 +4,39 @@
 //! [`Command`] on a channel and the worker answers with [`Response`]s on the
 //! reverse channel, which the UI drains in `AppSpec::poll`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use filink_core::{Config, Core, CoreError, CoreEvent, ServerStatus};
+use filink_core::{Cancel, Config, Core, CoreError, CoreEvent, ServerStatus};
 use filink_discovery::DiscoveredDevice;
 use filink_protocol::{child_path, BrowseResponse, DEFAULT_PAGE_SIZE};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::Semaphore;
 
 /// How many UI commands may be queued before back-pressure kicks in.
 const COMMAND_QUEUE: usize = 256;
+
+/// How many transfers may run at the same time. Extra transfers wait in the
+/// queue (the UI shows them as "в очереди") until a slot frees up.
+const MAX_PARALLEL_TRANSFERS: usize = 3;
+
+/// A single transfer may not run longer than this; when it does, it is
+/// cancelled (which cleans up partial files) and reported as failed.
+const TRANSFER_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 pub enum Command {
     Start,
     Stop,
     BrowseLocal { path: String },
     BrowsePeer { fingerprint: String, path: String },
-    Download { fingerprint: String, remote_path: String, dest_dir: String },
-    Upload { fingerprint: String, local_path: String, remote_dir: String },
+    /// Start a download. `id` is chosen by the UI so it can match progress
+    /// events and cancel the transfer before the first event arrives.
+    Download { id: String, fingerprint: String, remote_path: String, dest_dir: String },
+    Upload { id: String, fingerprint: String, local_path: String, remote_dir: String },
+    /// Cancel a queued or running transfer by its `id`.
+    Cancel { id: String },
     SetAlias { alias: String },
     /// Replace the shared folder and the peer-write switch (settings dialog).
     SetShare { root: PathBuf, allow_writes: bool },
@@ -35,12 +49,23 @@ pub enum Command {
     Delete { fingerprint: Option<String>, path: String },
 }
 
+/// Final state of a transfer task. Progress and completion also arrive as
+/// [`CoreEvent`]s while the task runs; this covers the cases where no core
+/// event is emitted (cancelled while still queued, or a transfer that timed
+/// out before it could start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransferOutcome {
+    Done(String),
+    Failed(String),
+    Cancelled,
+}
+
 pub enum Response {
     Snapshot(Box<Snapshot>),
     Server(Result<ServerStatus, String>),
     Local(Result<BrowseResponse, String>),
     Remote(Result<BrowseResponse, String>),
-    Transfer(Result<String, String>),
+    Transfer { id: String, outcome: TransferOutcome },
     Config(Result<Config, String>),
     /// Outcome of a [`Command::MakeDir`] / [`Command::Rename`] /
     /// [`Command::Delete`]; the UI reloads the panes on success.
@@ -133,11 +158,25 @@ impl Service {
                     };
                     let _ = resp_tx.send(Response::Snapshot(Box::new(snapshot)));
 
+                    // Transfers run as their own tasks so browsing and other
+                    // commands never wait behind a long copy.
+                    let queue = Arc::new(TransferQueue {
+                        cancels: Arc::new(Mutex::new(HashMap::new())),
+                        slots: Arc::new(Semaphore::new(MAX_PARALLEL_TRANSFERS)),
+                        responses: resp_tx.clone(),
+                    });
+
                     while let Some(cmd) = cmd_rx.recv().await {
-                        if handle(&core, cmd, &resp_tx).await.is_err() {
+                        if handle(&core, &queue, cmd, &resp_tx).await.is_err() {
                             // The UI is gone; stop serving it.
                             break;
                         }
+                    }
+                    // Stop transfers that are still queued or running.
+                    let pending: Vec<Cancel> =
+                        queue.cancels.lock().unwrap().values().cloned().collect();
+                    for cancel in pending {
+                        cancel.cancel();
                     }
                     core.stop().await;
                 });
@@ -171,8 +210,108 @@ impl Service {
     pub const QUEUE: usize = COMMAND_QUEUE;
 }
 
+/// Owns the cancel flags of all transfers and the pool of running slots.
+struct TransferQueue {
+    cancels: Arc<Mutex<HashMap<String, Cancel>>>,
+    slots: Arc<Semaphore>,
+    responses: UnboundedSender<Response>,
+}
+
+enum TransferJob {
+    Download { fingerprint: String, remote_path: String, dest_dir: String },
+    Upload { fingerprint: String, local_path: String, remote_dir: String },
+}
+
+impl TransferQueue {
+    fn spawn(&self, core: Arc<Core>, id: String, job: TransferJob) {
+        let cancel = Cancel::new();
+        self.cancels.lock().unwrap().insert(id.clone(), cancel.clone());
+        let slots = self.slots.clone();
+        let responses = self.responses.clone();
+        let cancels = self.cancels.clone();
+        tokio::spawn(async move {
+            let outcome = run_transfer(core, &id, &job, cancel, slots).await;
+            cancels.lock().unwrap().remove(&id);
+            let _ = responses.send(Response::Transfer { id, outcome });
+        });
+    }
+
+    fn cancel(&self, id: &str) {
+        if let Some(cancel) = self.cancels.lock().unwrap().get(id) {
+            cancel.cancel();
+        }
+    }
+}
+
+/// Wait for a free slot, run the transfer and map its result to an outcome.
+/// Cancellation is cooperative: the core stops at the next chunk boundary and
+/// removes partial files; a transfer cancelled while queued never starts.
+async fn run_transfer(
+    core: Arc<Core>,
+    id: &str,
+    job: &TransferJob,
+    cancel: Cancel,
+    slots: Arc<Semaphore>,
+) -> TransferOutcome {
+    let permit = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return TransferOutcome::Cancelled,
+        permit = slots.acquire_owned() => match permit {
+            Ok(permit) => permit,
+            Err(_) => return TransferOutcome::Failed("очередь передач остановлена".into()),
+        },
+    };
+    if cancel.is_cancelled() {
+        return TransferOutcome::Cancelled;
+    }
+
+    let work = async {
+        match job {
+            TransferJob::Download { fingerprint, remote_path, dest_dir } => {
+                core.download_with(
+                    id.to_string(),
+                    fingerprint,
+                    remote_path,
+                    dest_dir,
+                    Some(cancel.clone()),
+                )
+                .await
+            }
+            TransferJob::Upload { fingerprint, local_path, remote_dir } => {
+                core.upload_with(
+                    id.to_string(),
+                    fingerprint,
+                    local_path,
+                    remote_dir,
+                    Some(cancel.clone()),
+                )
+                .await
+            }
+        }
+    };
+    tokio::pin!(work);
+    let limit = tokio::time::sleep(TRANSFER_TIME_LIMIT);
+    tokio::pin!(limit);
+    let result = tokio::select! {
+        result = &mut work => result,
+        _ = &mut limit => {
+            // Ask the core to stop (it cleans up partial files), then let it
+            // finish unwinding instead of dropping the future mid-write.
+            cancel.cancel();
+            work.await
+        }
+    };
+    drop(permit);
+    match result {
+        Ok(path) => TransferOutcome::Done(path),
+        Err(err) if err.is_cancelled() => TransferOutcome::Cancelled,
+        Err(err) => TransferOutcome::Failed(err.to_string()),
+    }
+}
+
 async fn handle(
-    core: &Core,
+    core: &Arc<Core>,
+    queue: &Arc<TransferQueue>,
     cmd: Command,
     resp: &UnboundedSender<Response>,
 ) -> Result<(), ()> {
@@ -198,21 +337,25 @@ async fn handle(
                 core.browse_peer(&fingerprint, &path, 0, DEFAULT_PAGE_SIZE).await,
             )),
         ),
-        Command::Download { fingerprint, remote_path, dest_dir } => {
-            let result = tokio::time::timeout(
-                Duration::from_secs(600),
-                core.download(&fingerprint, &remote_path, &dest_dir),
-            )
-            .await;
-            send(resp, Response::Transfer(flatten(result, "скачивание прервано")))
+        Command::Download { id, fingerprint, remote_path, dest_dir } => {
+            queue.spawn(
+                core.clone(),
+                id,
+                TransferJob::Download { fingerprint, remote_path, dest_dir },
+            );
+            Ok(())
         }
-        Command::Upload { fingerprint, local_path, remote_dir } => {
-            let result = tokio::time::timeout(
-                Duration::from_secs(600),
-                core.upload(&fingerprint, &local_path, &remote_dir),
-            )
-            .await;
-            send(resp, Response::Transfer(flatten(result, "отправка прервана")))
+        Command::Upload { id, fingerprint, local_path, remote_dir } => {
+            queue.spawn(
+                core.clone(),
+                id,
+                TransferJob::Upload { fingerprint, local_path, remote_dir },
+            );
+            Ok(())
+        }
+        Command::Cancel { id } => {
+            queue.cancel(&id);
+            Ok(())
         }
         Command::SetAlias { alias } => {
             let result = core.set_alias(alias).await;
@@ -277,16 +420,6 @@ fn send(resp: &UnboundedSender<Response>, value: Response) -> Result<(), ()> {
 
 fn map_browse(result: Result<BrowseResponse, CoreError>) -> Result<BrowseResponse, String> {
     result.map_err(|err| err.to_string())
-}
-
-fn flatten(
-    result: Result<Result<String, CoreError>, tokio::time::error::Elapsed>,
-    timeout_message: &str,
-) -> Result<String, String> {
-    match result {
-        Ok(inner) => inner.map_err(|err| err.to_string()),
-        Err(_) => Err(timeout_message.to_string()),
-    }
 }
 
 /// Public helpers re-exported for the UI layer.

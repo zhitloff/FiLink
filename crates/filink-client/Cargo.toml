@@ -14,3 +14,4 @@ tokio.workspace = true
 futures-util.workspace = true
 bytes.workspace = true
 reqwest.workspace = true
+tokio-util.workspace = true

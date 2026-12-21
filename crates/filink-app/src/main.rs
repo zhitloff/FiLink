@@ -20,7 +20,7 @@ use rune::{
     ScrollSpec, Shape, TextEdit, Tx, WakeKey, canvas, col, el, row, spacer, text, text_input,
 };
 
-use service::{Command, Response, Service, format_age, format_size, now_ms};
+use service::{Command, Response, Service, TransferOutcome, format_age, format_size, now_ms};
 
 const ACCENT: Color = Color { r: 0.31, g: 0.50, b: 1.0, a: 1.0 };
 const DANGER: Color = Color { r: 0.92, g: 0.35, b: 0.35, a: 1.0 };
@@ -35,9 +35,18 @@ const POLL_WAKE: WakeKey = WakeKey::new(1);
 
 #[derive(Clone, Debug, PartialEq)]
 enum TransferStatus {
+    /// Waiting for a free transfer slot.
+    Queued,
     Active,
     Done,
     Failed(String),
+    Cancelled,
+}
+
+impl TransferStatus {
+    fn is_live(&self) -> bool {
+        matches!(self, TransferStatus::Queued | TransferStatus::Active)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +136,8 @@ struct State {
     mobile_tab: MobileTab,
 
     transfers: Vec<Transfer>,
+    /// Monotonic counter for transfer ids started from this UI.
+    transfer_seq: u64,
     toast: Option<Toast>,
 
     settings_open: bool,
@@ -154,6 +165,7 @@ impl State {
             remote: Pane { path: "/".into(), ..Pane::default() },
             mobile_tab: MobileTab::Local,
             transfers: Vec::new(),
+            transfer_seq: 0,
             toast: None,
             settings_open: false,
             alias_edit: TextEdit::default(),
@@ -275,6 +287,30 @@ impl State {
         }
     }
 
+    /// Fresh transfer id: unique across restarts and cheap to build.
+    fn next_transfer_id(&mut self) -> String {
+        self.transfer_seq += 1;
+        format!("t{}-{}", now_ms(), self.transfer_seq)
+    }
+
+    /// Register a new transfer as queued and return its id.
+    fn queue_transfer(&mut self, direction: Direction, path: &str) -> String {
+        let id = self.next_transfer_id();
+        self.transfers.insert(
+            0,
+            Transfer {
+                id: id.clone(),
+                direction,
+                path: path.to_string(),
+                done: 0,
+                total: 0,
+                status: TransferStatus::Queued,
+            },
+        );
+        self.transfers.truncate(20);
+        id
+    }
+
     fn download_selected(&mut self) {
         let Some(fp) = self.selected_device.clone() else {
             self.toast("Сначала выберите устройство", true);
@@ -283,7 +319,9 @@ impl State {
         let Some(entry) = self.remote.selected_entry().cloned() else {
             return;
         };
+        let id = self.queue_transfer(Direction::Download, &entry.path);
         self.send(Command::Download {
+            id,
             fingerprint: fp,
             remote_path: entry.path,
             dest_dir: self.local.path.clone(),
@@ -299,11 +337,18 @@ impl State {
             self.toast("Выберите файл или папку в локальной панели", true);
             return;
         };
+        let id = self.queue_transfer(Direction::Upload, &entry.path);
         self.send(Command::Upload {
+            id,
             fingerprint: fp,
             local_path: entry.path,
             remote_dir: self.remote.path.clone(),
         });
+    }
+
+    /// Ask the worker to cancel a queued or running transfer.
+    fn cancel_transfer(&mut self, id: &str) {
+        self.send(Command::Cancel { id: id.to_string() });
     }
 
     fn toggle_server(&mut self) {
@@ -479,61 +524,118 @@ impl State {
                 }
             }
             CoreEvent::TransferDone { id, direction, path } => {
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
-                    t.status = TransferStatus::Done;
-                    t.done = t.total;
-                } else {
-                    self.transfers.insert(
-                        0,
-                        Transfer {
-                            id,
-                            direction,
-                            path: path.clone(),
-                            done: 0,
-                            total: 0,
-                            status: TransferStatus::Done,
-                        },
-                    );
-                    self.transfers.truncate(20);
-                }
-                // The file we moved has landed on the other side; refresh the
-                // destination pane so it shows up.
-                match direction {
-                    Direction::Download => {
-                        let local = self.local.path.clone();
-                        self.load_local(&local);
-                        self.toast(format!("Скопировано: {path}"), false);
-                    }
-                    Direction::Upload => {
-                        if let Some(fp) = self.selected_device.clone() {
-                            self.send(Command::BrowsePeer {
-                                fingerprint: fp,
-                                path: self.remote.path.clone(),
-                            });
-                        }
-                        self.toast(format!("Отправлено: {path}"), false);
-                    }
-                }
+                self.transfer_finished(&id, direction, &path);
             }
             CoreEvent::TransferFailed { id, direction, path, error } => {
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
-                    t.status = TransferStatus::Failed(error.clone());
-                } else {
-                    self.transfers.insert(
-                        0,
-                        Transfer {
-                            id,
-                            direction,
-                            path: path.clone(),
-                            done: 0,
-                            total: 0,
-                            status: TransferStatus::Failed(error.clone()),
-                        },
-                    );
-                    self.transfers.truncate(20);
-                }
-                self.toast(format!("{path}: {error}"), true);
+                self.transfer_failed(&id, direction, &path, error);
             }
+            CoreEvent::TransferCancelled { id, direction, path } => {
+                self.transfer_cancelled(&id, direction, &path);
+            }
+        }
+    }
+
+    /// The transfer landed. Reported twice (core event + worker response), so
+    /// the pane refresh and toast only run for the first report, while the
+    /// transfer was still live.
+    fn transfer_finished(&mut self, id: &str, direction: Direction, path: &str) {
+        let was_live = self
+            .transfers
+            .iter()
+            .find(|t| t.id == id)
+            .is_none_or(|t| t.status.is_live());
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+            t.status = TransferStatus::Done;
+            t.done = t.total;
+        } else {
+            self.transfers.insert(
+                0,
+                Transfer {
+                    id: id.to_string(),
+                    direction,
+                    path: path.to_string(),
+                    done: 0,
+                    total: 0,
+                    status: TransferStatus::Done,
+                },
+            );
+            self.transfers.truncate(20);
+        }
+        if !was_live {
+            return;
+        }
+        // The file we moved has landed on the other side; refresh the
+        // destination pane so it shows up.
+        match direction {
+            Direction::Download => {
+                let local = self.local.path.clone();
+                self.load_local(&local);
+                self.toast(format!("Скопировано: {path}"), false);
+            }
+            Direction::Upload => {
+                if let Some(fp) = self.selected_device.clone() {
+                    self.send(Command::BrowsePeer {
+                        fingerprint: fp,
+                        path: self.remote.path.clone(),
+                    });
+                }
+                self.toast(format!("Отправлено: {path}"), false);
+            }
+        }
+    }
+
+    fn transfer_failed(&mut self, id: &str, direction: Direction, path: &str, error: String) {
+        let was_live = self
+            .transfers
+            .iter()
+            .find(|t| t.id == id)
+            .is_none_or(|t| t.status.is_live());
+        if !was_live {
+            return;
+        }
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+            t.status = TransferStatus::Failed(error.clone());
+        } else {
+            self.transfers.insert(
+                0,
+                Transfer {
+                    id: id.to_string(),
+                    direction,
+                    path: path.to_string(),
+                    done: 0,
+                    total: 0,
+                    status: TransferStatus::Failed(error.clone()),
+                },
+            );
+            self.transfers.truncate(20);
+        }
+        self.toast(format!("{path}: {error}"), true);
+    }
+
+    fn transfer_cancelled(&mut self, id: &str, direction: Direction, path: &str) {
+        let was_live = self
+            .transfers
+            .iter()
+            .find(|t| t.id == id)
+            .is_none_or(|t| t.status.is_live());
+        if !was_live {
+            return;
+        }
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+            t.status = TransferStatus::Cancelled;
+        } else {
+            self.transfers.insert(
+                0,
+                Transfer {
+                    id: id.to_string(),
+                    direction,
+                    path: path.to_string(),
+                    done: 0,
+                    total: 0,
+                    status: TransferStatus::Cancelled,
+                },
+            );
+            self.transfers.truncate(20);
         }
     }
 
@@ -588,13 +690,31 @@ impl State {
                 self.remote.loading = false;
                 self.toast(format!("Устройство не ответило: {err}"), true);
             }
-            Response::Transfer(Ok(_)) => {
-                // Final state arrives through `TransferDone`; nothing to do here.
-            }
-            Response::Transfer(Err(err)) => {
-                // `TransferFailed` already reported it through the event stream;
-                // only duplicate when no event will follow (e.g. timeout).
-                tracing::debug!(%err, "transfer command failed");
+            Response::Transfer { id, outcome } => {
+                // Usually the core event already reported the result; these
+                // helpers ignore a second report for a settled transfer. The
+                // response is the only report when the task never ran (it was
+                // cancelled while queued) or failed without touching the core.
+                let Some((direction, path)) = self
+                    .transfers
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| (t.direction, t.path.clone()))
+                else {
+                    tracing::debug!(%id, "transfer response for an unknown id");
+                    return;
+                };
+                match outcome {
+                    TransferOutcome::Done(dest) => {
+                        self.transfer_finished(&id, direction, &dest);
+                    }
+                    TransferOutcome::Failed(err) => {
+                        self.transfer_failed(&id, direction, &path, err);
+                    }
+                    TransferOutcome::Cancelled => {
+                        self.transfer_cancelled(&id, direction, &path);
+                    }
+                }
             }
             Response::Config(Ok(config)) => {
                 let new_root = config.shared_root.display().to_string();
@@ -670,10 +790,7 @@ fn poll(state: &mut State, _now: f64, tx: &mut Tx) -> bool {
     }
     // While there is an active transfer, keep polling often so progress bars
     // animate smoothly; otherwise an idle window draws nothing.
-    if state
-        .transfers
-        .iter()
-        .any(|t| t.status == TransferStatus::Active)
+    if state.transfers.iter().any(|t| t.status.is_live())
         || state.local.loading
         || state.remote.loading
     {
@@ -1389,6 +1506,7 @@ fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
         };
         let name = tr.path.rsplit('/').next().unwrap_or(&tr.path).to_string();
         let (status_color, status_text) = match &tr.status {
+            TransferStatus::Queued => (t.text_secondary, "в очереди".to_string()),
             TransferStatus::Active => {
                 let pct = if tr.total > 0 {
                     format!("{}%", tr.done * 100 / tr.total)
@@ -1399,6 +1517,12 @@ fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
             }
             TransferStatus::Done => (OK, "готово".into()),
             TransferStatus::Failed(_) => (DANGER, "ошибка".into()),
+            TransferStatus::Cancelled => (t.text_secondary, "отменено".into()),
+        };
+        let bar_color = if tr.status == TransferStatus::Cancelled {
+            t.text_secondary
+        } else {
+            status_color
         };
         let bar_width = if tr.total > 0 {
             (tr.done as f32 / tr.total as f32).clamp(0.0, 1.0) * 110.0
@@ -1412,24 +1536,49 @@ fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
             .h(4.0)
             .radius(2.0)
             .fill(t.control_off)
-            .child(el().w(bar_width).h(4.0).radius(2.0).fill(status_color));
+            .child(el().w(bar_width).h(4.0).radius(2.0).fill(bar_color));
 
-        bar = bar.child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .shrink()
-                .child(text(arrow).font(type_::LABEL).color(t.text_secondary))
-                .child(
-                    text(name)
-                        .font(type_::LABEL)
-                        .color(t.text)
-                        .truncate()
-                        .max_w(160.0),
-                )
-                .child(track)
-                .child(text(status_text).font(type_::MONO_CAPTION).color(status_color)),
-        );
+        let mut item = row()
+            .key(format!("transfer-{}", tr.id))
+            .gap(6.0)
+            .center_y()
+            .shrink()
+            .child(text(arrow).font(type_::LABEL).color(t.text_secondary))
+            .child(
+                text(name.clone())
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .truncate()
+                    .max_w(160.0),
+            )
+            .child(track)
+            .child(text(status_text).font(type_::MONO_CAPTION).color(status_color));
+        if tr.status.is_live() {
+            // "×" cancels a queued or running transfer.
+            let id = tr.id.clone();
+            item = item.child(
+                el()
+                    .key(format!("cancel-{}", tr.id))
+                    .role("button")
+                    .label(format!("Отменить передачу {name}"))
+                    .help("Отменить передачу")
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .size(22.0, 22.0)
+                    .center()
+                    .radius(radius::SM)
+                    .hover_fill(t.hover)
+                    .press_fill(t.press)
+                    .on_press(move |s: &mut State| s.cancel_transfer(&id))
+                    .child(
+                        text("×")
+                            .font(type_::TITLE)
+                            .color(t.text_secondary),
+                    ),
+            );
+        }
+        bar = bar.child(item);
     }
     bar
 }
@@ -2045,10 +2194,26 @@ fn seed_demo(s: &mut State) {
         Transfer {
             id: "t2".into(),
             direction: Direction::Upload,
+            path: "/Фото".into(),
+            done: 0,
+            total: 0,
+            status: TransferStatus::Queued,
+        },
+        Transfer {
+            id: "t3".into(),
+            direction: Direction::Upload,
             path: "/отчёт.pdf".into(),
             done: 2_400_000,
             total: 2_400_000,
             status: TransferStatus::Done,
+        },
+        Transfer {
+            id: "t4".into(),
+            direction: Direction::Download,
+            path: "/письмо.txt".into(),
+            done: 400,
+            total: 900,
+            status: TransferStatus::Cancelled,
         },
     ];
 }
@@ -2324,6 +2489,100 @@ mod tests {
         assert!(rt.state.confirm_delete.is_none());
     }
 
+    #[test]
+    fn live_transfers_show_a_cancel_button() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        // Active (t1) and queued (t2) transfers can be cancelled; finished
+        // (t3, t4) ones cannot.
+        assert!(rt.find("cancel-t1").is_some());
+        assert!(rt.find("cancel-t2").is_some());
+        assert!(rt.find("cancel-t3").is_none());
+        assert!(rt.find("cancel-t4").is_none());
+    }
+
+    #[test]
+    fn transfer_status_transitions_are_deduplicated() {
+        let mut state = State::new();
+        let response = |entries: Vec<FileEntry>| Response::Local(Ok(filink_protocol::BrowseResponse {
+            path: "/".into(),
+            parent: None,
+            entries,
+            total: 0,
+            offset: 0,
+            limit: 500,
+        }));
+
+        // Event path: queued -> active (progress) -> done (event), then the
+        // duplicate worker response must not refresh the pane or toast again.
+        let id = state.queue_transfer(Direction::Download, "/f.bin");
+        assert_eq!(state.transfers[0].status, TransferStatus::Queued);
+        state.handle_event(CoreEvent::TransferProgress {
+            id: id.clone(),
+            direction: Direction::Download,
+            path: "/f.bin".into(),
+            done: 40,
+            total: 100,
+        });
+        assert_eq!(state.transfers[0].status, TransferStatus::Active);
+        assert_eq!(state.transfers[0].done, 40);
+        state.handle_event(CoreEvent::TransferDone {
+            id: id.clone(),
+            direction: Direction::Download,
+            path: "/f.bin".into(),
+        });
+        assert_eq!(state.transfers[0].status, TransferStatus::Done);
+        assert!(state.local.loading, "a finished download refreshes the pane");
+        state.handle_response(response(Vec::new()));
+        assert!(!state.local.loading);
+        state.toast = None;
+        state.handle_response(Response::Transfer {
+            id,
+            outcome: TransferOutcome::Done("/f.bin".into()),
+        });
+        assert!(!state.local.loading, "duplicate Done must not refresh again");
+        assert!(state.toast.is_none());
+
+        // Response-only cancel: the task was cancelled while still queued and
+        // never emitted a core event.
+        let id = state.queue_transfer(Direction::Upload, "/queued.bin");
+        state.handle_response(Response::Transfer {
+            id,
+            outcome: TransferOutcome::Cancelled,
+        });
+        assert_eq!(state.transfers[0].status, TransferStatus::Cancelled);
+        assert!(state.toast.is_none(), "cancelling is not an error toast");
+
+        // Event cancel, then a duplicate response cancel: stays cancelled.
+        let id = state.queue_transfer(Direction::Download, "/slow.bin");
+        state.handle_event(CoreEvent::TransferCancelled {
+            id: id.clone(),
+            direction: Direction::Download,
+            path: "/slow.bin".into(),
+        });
+        assert_eq!(state.transfers[0].status, TransferStatus::Cancelled);
+        state.handle_response(Response::Transfer {
+            id,
+            outcome: TransferOutcome::Cancelled,
+        });
+        assert_eq!(state.transfers[0].status, TransferStatus::Cancelled);
+
+        // Response-only failure (e.g. the time limit) marks the transfer failed
+        // and tells the user once.
+        let id = state.queue_transfer(Direction::Download, "/stuck.bin");
+        state.handle_response(Response::Transfer {
+            id,
+            outcome: TransferOutcome::Failed("время вышло".into()),
+        });
+        assert_eq!(
+            state.transfers[0].status,
+            TransferStatus::Failed("время вышло".into())
+        );
+        assert!(state.toast.as_ref().is_some_and(|t| t.error && t.text.contains("время вышло")));
+    }
+
     /// Headless end-to-end check of the UI state against the real Tokio
     /// worker: the UI's core browses a local folder, then a `Core` peer is
     /// discovered and a file is downloaded from it into the UI's own share.
@@ -2362,6 +2621,8 @@ mod tests {
         std::fs::write(peer_share.join("docs").join("readme.txt"), "read me").unwrap();
         std::fs::write(peer_share.join("docs").join("nested").join("deep.txt"), "deep").unwrap();
         std::fs::write(local_share.join("local.txt"), "local file").unwrap();
+        // A big file so a transfer stays in flight long enough to observe.
+        std::fs::write(peer_share.join("blob.bin"), vec![7u8; 48 * 1024 * 1024]).unwrap();
 
         // The peer is a second real core (the UI never drives it). It announces
         // over the same multicast group and serves its share over HTTP. Keep
@@ -2458,7 +2719,7 @@ mod tests {
         assert!(
             wait_until(
                 &mut state,
-                &mut |s| !s.remote.loading && s.remote.entries.len() == 2,
+                &mut |s| !s.remote.loading && s.remote.entries.len() == 3,
                 Duration::from_secs(10),
             ),
             "remote browse should list the peer's folder, toast: {:?}",
@@ -2466,6 +2727,7 @@ mod tests {
         );
         assert!(state.remote.entries.iter().any(|e| e.name == "hello.txt"));
         assert!(state.remote.entries.iter().any(|e| e.name == "docs" && e.kind == EntryKind::Directory));
+        assert!(state.remote.entries.iter().any(|e| e.name == "blob.bin"));
 
         // Select the file and click the "download" button, exactly as the UI does.
         state.remote.selected = Some("/hello.txt".into());
@@ -2584,6 +2846,69 @@ mod tests {
             ),
             "remote mkdir should create the folder on the peer, toast: {:?}",
             state.toast
+        );
+
+        // ---- transfer queue: browsing is not blocked, transfers cancel ----
+
+        state.load_remote("/");
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| !s.remote.loading && s.remote.entries.iter().any(|e| e.name == "blob.bin"),
+                Duration::from_secs(10),
+            ),
+            "root listing with blob.bin expected, toast: {:?}",
+            state.toast
+        );
+
+        // Start the big download, then browse the local folder right away.
+        state.transfers.clear();
+        state.remote.selected = Some("/blob.bin".into());
+        state.download_selected();
+        let blob_id = state.transfers[0].id.clone();
+        state.local.loading = true;
+        state.send(Command::BrowseLocal { path: "/".into() });
+        assert!(
+            wait_until(&mut state, &mut |s| !s.local.loading, Duration::from_secs(5)),
+            "local browse should answer while the transfer runs"
+        );
+        // A serial worker would only answer this after the whole copy finished.
+        let blob = state.transfers.iter().find(|t| t.id == blob_id).unwrap();
+        assert!(
+            blob.status.is_live(),
+            "browse answered only after the transfer finished ({}); transfers block the worker",
+            if blob.status == TransferStatus::Done { "done" } else { "settled" }
+        );
+
+        // Cancel it: the transfer stops being live, no partial file remains.
+        state.cancel_transfer(&blob_id);
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| s
+                    .transfers
+                    .iter()
+                    .any(|t| t.id == blob_id && t.status == TransferStatus::Cancelled),
+                Duration::from_secs(10),
+            ),
+            "cancelled transfer should be reported, transfers: {:?}",
+            state.transfers
+        );
+        // Give a late cleanup a moment, then make sure nothing half-written stays.
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |_| !local_share.join("blob.bin").exists(),
+                Duration::from_secs(5),
+            ),
+            "cancelled download left a partial blob.bin behind"
+        );
+        // The worker is still responsive after the cancel.
+        state.local.loading = true;
+        state.send(Command::BrowseLocal { path: "/".into() });
+        assert!(
+            wait_until(&mut state, &mut |s| !s.local.loading, Duration::from_secs(5)),
+            "browse after cancel should answer"
         );
 
         state.send(Command::Stop);

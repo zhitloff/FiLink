@@ -48,6 +48,17 @@ pub enum CoreError {
     NotAFile,
 }
 
+impl CoreError {
+    /// Whether the operation stopped because its [`Cancel`] flag was raised.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, CoreError::Client(ClientError::Cancelled))
+    }
+}
+
+/// Re-exported so callers can cancel a [`Core::download_with`] /
+/// [`Core::upload_with`] transfer.
+pub use filink_client::Cancel;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Direction {
@@ -86,6 +97,13 @@ pub enum CoreEvent {
         direction: Direction,
         path: String,
         error: String,
+    },
+    /// The transfer stopped because its [`Cancel`] flag was raised. Partial
+    /// files are removed, like on a failure.
+    TransferCancelled {
+        id: String,
+        direction: Direction,
+        path: String,
     },
 }
 
@@ -443,7 +461,28 @@ impl Core {
         remote_path: &str,
         dest_dir: &str,
     ) -> Result<String, CoreError> {
-        let id = Uuid::new_v4().to_string();
+        self.download_with(
+            Uuid::new_v4().to_string(),
+            fingerprint,
+            remote_path,
+            dest_dir,
+            None,
+        )
+        .await
+    }
+
+    /// [`Core::download`] with a caller-chosen transfer id (so a shell can
+    /// match progress events to its own queue entries) and an optional
+    /// [`Cancel`] flag. On failure or cancellation a half-written file is
+    /// removed; files already copied from a folder stay.
+    pub async fn download_with(
+        &self,
+        id: String,
+        fingerprint: &str,
+        remote_path: &str,
+        dest_dir: &str,
+        cancel: Option<Cancel>,
+    ) -> Result<String, CoreError> {
         let progress = self.progress_fn(
             id.clone(),
             Direction::Download,
@@ -453,7 +492,7 @@ impl Core {
         // Every failure, including ones before the first byte is sent, must
         // reach the UI: otherwise the only trace is a toast that disappears.
         match self
-            .download_inner(fingerprint, remote_path, dest_dir, Some(progress))
+            .download_inner(fingerprint, remote_path, dest_dir, Some(progress), cancel.as_ref())
             .await
         {
             Ok(dest) => {
@@ -463,6 +502,14 @@ impl Core {
                     path: dest.clone(),
                 });
                 Ok(dest)
+            }
+            Err(err) if err.is_cancelled() => {
+                let _ = self.events.send(CoreEvent::TransferCancelled {
+                    id,
+                    direction: Direction::Download,
+                    path: remote_path.to_string(),
+                });
+                Err(err)
             }
             Err(err) => {
                 let _ = self.events.send(CoreEvent::TransferFailed {
@@ -482,7 +529,11 @@ impl Core {
         remote_path: &str,
         dest_dir: &str,
         progress: Option<ProgressFn>,
+        cancel: Option<&Cancel>,
     ) -> Result<String, CoreError> {
+        if cancel.is_some_and(Cancel::is_cancelled) {
+            return Err(ClientError::Cancelled.into());
+        }
         let client = self.client_for(fingerprint).await?;
         let entry = client.metadata(remote_path).await?;
 
@@ -493,16 +544,20 @@ impl Core {
 
         if entry.kind == EntryKind::Directory {
             vfs.create_dir(&dest).await?;
-            download_tree(&client, vfs.as_ref(), remote_path, &dest, progress).await?;
+            download_tree(&client, vfs.as_ref(), remote_path, &dest, progress, cancel).await?;
             return Ok(dest);
         }
 
         let writer = vfs.open_write(&dest, 0).await?;
-        match client.download_to(remote_path, writer, progress).await {
+        let downloaded = match cancel {
+            Some(cancel) => client.download_to_cancellable(remote_path, writer, progress, cancel).await,
+            None => client.download_to(remote_path, writer, progress).await,
+        };
+        match downloaded {
             Ok(_) => Ok(dest),
             Err(err) => {
-                // A failed download leaves a half-written file; remove it so
-                // "copy" never appears to have produced a broken file.
+                // A failed/stopped download leaves a half-written file; remove
+                // it so "copy" never appears to have produced a broken file.
                 let _ = vfs.remove(&dest).await;
                 Err(err.into())
             }
@@ -518,13 +573,32 @@ impl Core {
         local_path: &str,
         remote_dir: &str,
     ) -> Result<String, CoreError> {
-        let id = Uuid::new_v4().to_string();
+        self.upload_with(
+            Uuid::new_v4().to_string(),
+            fingerprint,
+            local_path,
+            remote_dir,
+            None,
+        )
+        .await
+    }
+
+    /// [`Core::upload`] with a caller-chosen transfer id and an optional
+    /// [`Cancel`] flag.
+    pub async fn upload_with(
+        &self,
+        id: String,
+        fingerprint: &str,
+        local_path: &str,
+        remote_dir: &str,
+        cancel: Option<Cancel>,
+    ) -> Result<String, CoreError> {
         // Until the target path is known, the local path names the transfer;
         // for an upload the file name is the same on both sides.
         let progress = self.progress_fn(id.clone(), Direction::Upload, local_path.to_string());
 
         match self
-            .upload_inner(fingerprint, local_path, remote_dir, Some(progress))
+            .upload_inner(fingerprint, local_path, remote_dir, Some(progress), cancel.as_ref())
             .await
         {
             Ok(remote_path) => {
@@ -534,6 +608,14 @@ impl Core {
                     path: remote_path.clone(),
                 });
                 Ok(remote_path)
+            }
+            Err(err) if err.is_cancelled() => {
+                let _ = self.events.send(CoreEvent::TransferCancelled {
+                    id,
+                    direction: Direction::Upload,
+                    path: local_path.to_string(),
+                });
+                Err(err)
             }
             Err(err) => {
                 let _ = self.events.send(CoreEvent::TransferFailed {
@@ -553,7 +635,11 @@ impl Core {
         local_path: &str,
         remote_dir: &str,
         progress: Option<ProgressFn>,
+        cancel: Option<&Cancel>,
     ) -> Result<String, CoreError> {
+        if cancel.is_some_and(Cancel::is_cancelled) {
+            return Err(ClientError::Cancelled.into());
+        }
         let client = self.client_for(fingerprint).await?;
         let vfs = self.vfs.read().unwrap().clone();
         let entry = vfs.metadata(local_path).await?;
@@ -563,16 +649,25 @@ impl Core {
         if entry.kind == EntryKind::Directory {
             let dest = unique_remote_path(&client, &remote_dir, &name).await?;
             client.create_dir(&dest).await?;
-            upload_tree(&client, vfs.as_ref(), local_path, &dest, progress).await?;
+            upload_tree(&client, vfs.as_ref(), local_path, &dest, progress, cancel).await?;
             return Ok(dest);
         }
 
         let reader = vfs.open_read(local_path).await?;
         let remote_path = child_path(&remote_dir, &name);
 
-        client
-            .upload_reader(reader, entry.size, &remote_path, progress)
-            .await?;
+        match cancel {
+            Some(cancel) => {
+                client
+                    .upload_reader_cancellable(reader, entry.size, &remote_path, progress, cancel)
+                    .await?;
+            }
+            None => {
+                client
+                    .upload_reader(reader, entry.size, &remote_path, progress)
+                    .await?;
+            }
+        }
         Ok(remote_path)
     }
 
@@ -768,18 +863,23 @@ async fn local_entries(vfs: &dyn Vfs, path: &str) -> Result<Vec<FileEntry>, Core
 }
 
 /// Copy the contents of `remote_dir` into the already-created `local_dir`.
-/// Never overwrites: colliding names get a ` (n)` suffix.
+/// Never overwrites: colliding names get a ` (n)` suffix. Cancellation is
+/// checked between entries and inside the current file's stream.
 async fn download_tree(
     client: &PeerClient,
     vfs: &dyn Vfs,
     remote_dir: &str,
     local_dir: &str,
     progress: Option<ProgressFn>,
+    cancel: Option<&Cancel>,
 ) -> Result<(), CoreError> {
     let mut queue: VecDeque<(String, String)> = VecDeque::new();
     queue.push_back((remote_dir.to_string(), local_dir.to_string()));
     while let Some((remote_dir, local_dir)) = queue.pop_front() {
         for entry in remote_entries(client, &remote_dir).await? {
+            if cancel.is_some_and(Cancel::is_cancelled) {
+                return Err(ClientError::Cancelled.into());
+            }
             let name = local_file_name(&entry.name);
             let dest = unique_virtual_path(vfs, &local_dir, &name).await?;
             if entry.kind == EntryKind::Directory {
@@ -788,7 +888,15 @@ async fn download_tree(
                 continue;
             }
             let writer = vfs.open_write(&dest, 0).await?;
-            if let Err(err) = client.download_to(&entry.path, writer, progress.clone()).await {
+            let downloaded = match cancel {
+                Some(cancel) => {
+                    client
+                        .download_to_cancellable(&entry.path, writer, progress.clone(), cancel)
+                        .await
+                }
+                None => client.download_to(&entry.path, writer, progress.clone()).await,
+            };
+            if let Err(err) = downloaded {
                 // Same rule as a single file: never leave a broken copy behind.
                 let _ = vfs.remove(&dest).await;
                 return Err(err.into());
@@ -805,11 +913,15 @@ async fn upload_tree(
     local_dir: &str,
     remote_dir: &str,
     progress: Option<ProgressFn>,
+    cancel: Option<&Cancel>,
 ) -> Result<(), CoreError> {
     let mut queue: VecDeque<(String, String)> = VecDeque::new();
     queue.push_back((local_dir.to_string(), remote_dir.to_string()));
     while let Some((local_dir, remote_dir)) = queue.pop_front() {
         for entry in local_entries(vfs, &local_dir).await? {
+            if cancel.is_some_and(Cancel::is_cancelled) {
+                return Err(ClientError::Cancelled.into());
+            }
             let name = remote_file_name(&entry.name);
             if entry.kind == EntryKind::Directory {
                 let dest = unique_remote_path(client, &remote_dir, &name).await?;
@@ -819,7 +931,16 @@ async fn upload_tree(
             }
             let reader = vfs.open_read(&entry.path).await?;
             let dest = child_path(&remote_dir, &name);
-            client.upload_reader(reader, entry.size, &dest, progress.clone()).await?;
+            match cancel {
+                Some(cancel) => {
+                    client
+                        .upload_reader_cancellable(reader, entry.size, &dest, progress.clone(), cancel)
+                        .await?;
+                }
+                None => {
+                    client.upload_reader(reader, entry.size, &dest, progress.clone()).await?;
+                }
+            }
         }
     }
     Ok(())

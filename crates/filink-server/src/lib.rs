@@ -224,12 +224,36 @@ async fn upload(
     let mut writer = service.vfs.open_write(&query.path, query.offset).await?;
     let mut stream = body.into_data_stream();
     let mut written = 0u64;
+    let mut failure: Option<ApiError> = None;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|err| ApiError::bad_request(err.to_string()))?;
-        writer.write_all(&chunk).await?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                failure = Some(ApiError::bad_request(err.to_string()));
+                break;
+            }
+        };
+        if let Err(err) = writer.write_all(&chunk).await {
+            failure = Some(err.into());
+            break;
+        }
         written += chunk.len() as u64;
     }
-    writer.flush().await?;
+    if failure.is_none()
+        && let Err(err) = writer.flush().await
+    {
+        failure = Some(err.into());
+    }
+    drop(writer);
+    if let Some(err) = failure {
+        // An interrupted upload (dropped connection, cancelled transfer) must
+        // not leave a half-written file on the peer. A resumed upload
+        // (`offset > 0`) keeps what it had appended to the existing file.
+        if query.offset == 0 {
+            let _ = service.vfs.remove(&query.path).await;
+        }
+        return Err(err);
+    }
     Ok(Json(UploadResult { written }))
 }
 

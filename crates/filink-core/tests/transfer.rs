@@ -239,6 +239,66 @@ async fn local_and_peer_mutations() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A pre-cancelled transfer stops before touching the network: no partial file
+/// is left behind on either side and the UI gets `TransferCancelled` with the
+/// caller's transfer id.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_transfer_reports_and_cleans_up() {
+    let base = std::env::temp_dir().join(format!("filink-e2e-cancel-{}", Uuid::new_v4()));
+    let a_share = base.join("share-a");
+    let b_share = base.join("share-b");
+    std::fs::create_dir_all(&a_share).unwrap();
+    std::fs::create_dir_all(&b_share).unwrap();
+
+    let a = Core::new(base.join("a")).unwrap();
+    let b = Core::new(base.join("b")).unwrap();
+    a.set_share(a_share.clone(), true).await.unwrap();
+    b.set_share(b_share.clone(), true).await.unwrap();
+    a.set_alias("E2E-CANCEL-A".into()).await.unwrap();
+    b.set_alias("E2E-CANCEL-B".into()).await.unwrap();
+    std::fs::write(b_share.join("big.bin"), vec![5u8; 256 * 1024]).unwrap();
+    std::fs::write(a_share.join("up.bin"), vec![6u8; 256 * 1024]).unwrap();
+
+    a.start().await.unwrap();
+    b.start().await.unwrap();
+    let b_fp = wait_for_alias(&a, "E2E-CANCEL-B").await;
+
+    // Download with the flag already raised.
+    let mut events = a.subscribe();
+    let cancel = filink_core::Cancel::new();
+    cancel.cancel();
+    let err = a
+        .download_with("dl-cancelled".into(), &b_fp, "/big.bin", "/", Some(cancel))
+        .await
+        .expect_err("a cancelled download must fail");
+    assert!(err.is_cancelled(), "unexpected error: {err}");
+    assert!(!a_share.join("big.bin").exists(), "no partial file may remain");
+
+    let mut saw_event = false;
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await {
+        if let CoreEvent::TransferCancelled { id, .. } = event
+            && id == "dl-cancelled"
+        {
+            saw_event = true;
+        }
+    }
+    assert!(saw_event, "TransferCancelled with the caller's id expected");
+
+    // Upload with the flag already raised.
+    let cancel = filink_core::Cancel::new();
+    cancel.cancel();
+    let err = a
+        .upload_with("up-cancelled".into(), &b_fp, "/up.bin", "/", Some(cancel))
+        .await
+        .expect_err("a cancelled upload must fail");
+    assert!(err.is_cancelled(), "unexpected error: {err}");
+    assert!(!b_share.join("up.bin").exists(), "nothing may reach the peer");
+
+    a.stop().await;
+    b.stop().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// `allowWrites = false` must block peers, not the local panel: the desktop
 /// still saves a downloaded file into its own shared folder.
 #[tokio::test(flavor = "multi_thread")]

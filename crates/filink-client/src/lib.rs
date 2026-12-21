@@ -24,6 +24,42 @@ pub type ProgressFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
 /// on a progress bar forever, with the invoke never resolving.
 const STALL_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Cooperative cancellation flag for an in-flight transfer. Clones share one
+/// token; a default (`Cancel::default()`) value is never cancelled, so
+/// callers that do not care about cancellation can ignore it.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Option<tokio_util::sync::CancellationToken>);
+
+impl Cancel {
+    /// A fresh, not-yet-cancelled token.
+    pub fn new() -> Self {
+        Self(Some(tokio_util::sync::CancellationToken::new()))
+    }
+
+    /// Ask the transfer to stop at its next cancellation point (or wake it
+    /// out of a blocking read / connect immediately).
+    pub fn cancel(&self) {
+        if let Some(token) = &self.0 {
+            token.cancel();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    }
+
+    /// Resolves once [`Cancel::cancel`] is called; pending forever for a
+    /// default token, which can never be cancelled.
+    pub async fn cancelled(&self) {
+        match &self.0 {
+            Some(token) => token.cancelled().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error("http error: {0}")]
@@ -32,6 +68,8 @@ pub enum ClientError {
     Io(#[from] std::io::Error),
     #[error("peer stopped sending data")]
     Stalled,
+    #[error("transfer cancelled")]
+    Cancelled,
     #[error("peer returned {status}: {message}")]
     Api {
         status: StatusCode,
@@ -54,7 +92,7 @@ impl PeerClient {
             // Peers are addressed directly on the LAN; a corporate HTTP proxy
             // from the environment must never intercept these requests.
             .no_proxy()
-            .user_agent(concat!("network-file-commander/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("filink/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { base, http }
@@ -173,27 +211,50 @@ impl PeerClient {
     pub async fn download_to<W>(
         &self,
         remote_path: &str,
-        mut writer: W,
+        writer: W,
         progress: Option<ProgressFn>,
     ) -> Result<u64, ClientError>
     where
         W: tokio::io::AsyncWrite + Send + Unpin,
     {
-        let response = self
-            .http
-            .get(self.url("/download"))
-            .query(&[("path", remote_path)])
-            .send()
-            .await?;
+        self.download_to_cancellable(remote_path, writer, progress, &Cancel::default())
+            .await
+    }
+
+    /// [`PeerClient::download_to`] with cooperative cancellation. Cancelling
+    /// the token while waiting for the peer or the next chunk wakes the
+    /// transfer immediately with [`ClientError::Cancelled`].
+    pub async fn download_to_cancellable<W>(
+        &self,
+        remote_path: &str,
+        mut writer: W,
+        progress: Option<ProgressFn>,
+        cancel: &Cancel,
+    ) -> Result<u64, ClientError>
+    where
+        W: tokio::io::AsyncWrite + Send + Unpin,
+    {
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ClientError::Cancelled),
+            response = self.http.get(self.url("/download")).query(&[("path", remote_path)]).send() => response?,
+        };
         let response = ensure_ok(response).await?;
         let total = response.content_length().unwrap_or(0);
 
         let mut stream = response.bytes_stream();
         let mut done = 0u64;
         loop {
-            let next = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
-                Ok(next) => next,
-                Err(_) => return Err(ClientError::Stalled),
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ClientError::Cancelled),
+                next = tokio::time::timeout(STALL_TIMEOUT, stream.next()) => match next {
+                    Ok(next) => next,
+                    Err(_) => return Err(ClientError::Stalled),
+                },
             };
             let Some(chunk) = next else { break };
             let chunk = chunk?;
@@ -231,11 +292,39 @@ impl PeerClient {
     where
         R: tokio::io::AsyncRead + Send + Unpin + 'static,
     {
+        self.upload_reader_cancellable(reader, size, remote_path, progress, &Cancel::default())
+            .await
+    }
+
+    /// [`PeerClient::upload_reader`] with cooperative cancellation: the body
+    /// stream stops at a chunk boundary and the in-flight request is dropped.
+    pub async fn upload_reader_cancellable<R>(
+        &self,
+        reader: R,
+        size: u64,
+        remote_path: &str,
+        progress: Option<ProgressFn>,
+        cancel: &Cancel,
+    ) -> Result<u64, ClientError>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    {
+        if cancel.is_cancelled() {
+            return Err(ClientError::Cancelled);
+        }
         let total = size;
 
+        let stream_cancel = cancel.clone();
         let stream = try_unfold((reader, 0u64), move |(mut reader, sent)| {
             let progress = progress.clone();
+            let cancel = stream_cancel.clone();
             async move {
+                if cancel.is_cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "transfer cancelled",
+                    ));
+                }
                 let mut buffer = vec![0u8; 64 * 1024];
                 let read = reader.read(&mut buffer).await?;
                 if read == 0 {
@@ -250,13 +339,17 @@ impl PeerClient {
             }
         });
 
-        let response = self
+        let request = self
             .http
             .put(self.url("/upload"))
             .query(&[("path", remote_path)])
             .body(reqwest::Body::wrap_stream(stream))
-            .send()
-            .await?;
+            .send();
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ClientError::Cancelled),
+            response = request => response?,
+        };
         let result: UploadResult = into_json(response).await?;
         Ok(result.written)
     }
