@@ -1,18 +1,20 @@
 //! Application core: identity, configuration, peer server, discovery and
-//! transfers. The Tauri layer is a thin shell over this crate, which keeps
-//! the logic testable and reusable by a future mobile shell.
+//! transfers. The UI (Rune) is a thin shell over this crate, which keeps the
+//! logic testable and reusable by mobile shells.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use filink_client::{PeerClient, ProgressFn};
+use filink_client::{ClientError, PeerClient, ProgressFn};
 use filink_discovery::{
     DiscoveredDevice, Discovery, DiscoveryConfig, DiscoveryEvent,
 };
 use filink_protocol::{
     child_path, file_name_of, normalize_virtual_path, BrowseResponse, Capabilities, DeviceInfo,
-    DeviceType, EntryKind, FileEntry, PathError, PROTOCOL_VERSION, DEFAULT_PORT,
+    DeviceType, EntryKind, FileEntry, PathError, DEFAULT_PAGE_SIZE, DEFAULT_PORT,
+    PROTOCOL_VERSION,
 };
 use filink_server::Server;
 use filink_vfs::{LocalVfs, ReadOnlyVfs, Vfs, VfsError};
@@ -24,6 +26,9 @@ use uuid::Uuid;
 const CONFIG_FILE: &str = "config.json";
 const IDENTITY_FILE: &str = "identity.json";
 const PROGRESS_STEP_BYTES: u64 = 1 << 20;
+/// How long a single candidate address gets to answer `/info` before the next
+/// one is tried.
+const CLIENT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -377,9 +382,10 @@ impl Core {
         Ok(client.metadata(path).await?)
     }
 
-    /// Copy a remote file into `dest_dir`, a virtual path of the local VFS
-    /// (normally the folder the local panel is showing). Returns the virtual
-    /// path the file was written to.
+    /// Copy a remote file or directory into `dest_dir`, a virtual path of the
+    /// local VFS (normally the folder the local panel is showing). Directories
+    /// are copied recursively; existing names are never overwritten. Returns
+    /// the virtual path the copy landed on.
     pub async fn download(
         &self,
         fingerprint: &str,
@@ -428,14 +434,17 @@ impl Core {
     ) -> Result<String, CoreError> {
         let client = self.client_for(fingerprint).await?;
         let entry = client.metadata(remote_path).await?;
-        if entry.kind == EntryKind::Directory {
-            return Err(CoreError::NotAFile);
-        }
 
         let vfs = self.vfs.read().unwrap().clone();
         let dest_dir = normalize_virtual_path(dest_dir)?;
         let name = local_file_name(&entry.name);
         let dest = unique_virtual_path(vfs.as_ref(), &dest_dir, &name).await?;
+
+        if entry.kind == EntryKind::Directory {
+            vfs.create_dir(&dest).await?;
+            download_tree(&client, vfs.as_ref(), remote_path, &dest, progress).await?;
+            return Ok(dest);
+        }
 
         let writer = vfs.open_write(&dest, 0).await?;
         match client.download_to(remote_path, writer, progress).await {
@@ -449,7 +458,9 @@ impl Core {
         }
     }
 
-    /// Upload a file from the local VFS into a directory on the peer.
+    /// Upload a file or directory from the local VFS into a directory on the
+    /// peer. Directories are copied recursively; the top-level folder gets a
+    /// unique name if one already exists on the peer.
     pub async fn upload(
         &self,
         fingerprint: &str,
@@ -495,13 +506,18 @@ impl Core {
         let client = self.client_for(fingerprint).await?;
         let vfs = self.vfs.read().unwrap().clone();
         let entry = vfs.metadata(local_path).await?;
-        if entry.kind == EntryKind::Directory {
-            return Err(CoreError::NotAFile);
-        }
-        let reader = vfs.open_read(local_path).await?;
-
         let remote_dir = normalize_virtual_path(remote_dir)?;
-        let remote_path = child_path(&remote_dir, &entry.name);
+        let name = remote_file_name(&entry.name);
+
+        if entry.kind == EntryKind::Directory {
+            let dest = unique_remote_path(&client, &remote_dir, &name).await?;
+            client.create_dir(&dest).await?;
+            upload_tree(&client, vfs.as_ref(), local_path, &dest, progress).await?;
+            return Ok(dest);
+        }
+
+        let reader = vfs.open_read(local_path).await?;
+        let remote_path = child_path(&remote_dir, &name);
 
         client
             .upload_reader(reader, entry.size, &remote_path, progress)
@@ -509,17 +525,32 @@ impl Core {
         Ok(remote_path)
     }
 
+    /// Pick a client for `fingerprint`. Multi-homed peers advertise one
+    /// address per interface (Wi-Fi, Ethernet, VPN, WSL…) and discovery may
+    /// have heard them from an adapter we cannot actually reach — a virtual
+    /// bridge refuses same-host traffic, a VPN route is down. So every
+    /// address is probed and the first peer that answers wins.
     async fn client_for(&self, fingerprint: &str) -> Result<PeerClient, CoreError> {
         let devices = self.devices().await;
         let device = devices
             .into_iter()
             .find(|device| device.info.fingerprint == fingerprint)
             .ok_or_else(|| CoreError::DeviceNotFound(fingerprint.to_string()))?;
-        let address = *device
-            .addresses
-            .first()
-            .ok_or_else(|| CoreError::DeviceNotFound(fingerprint.to_string()))?;
-        Ok(PeerClient::new(address, device.info.port))
+        let mut last_error: Option<ClientError> = None;
+        for address in &device.addresses {
+            let client = PeerClient::new(*address, device.info.port);
+            match tokio::time::timeout(CLIENT_PROBE_TIMEOUT, client.info()).await {
+                Ok(Ok(_)) => return Ok(client),
+                Ok(Err(err)) => last_error = Some(err),
+                Err(_) => {
+                    tracing::debug!(%address, port = device.info.port, "peer address timed out, trying the next one");
+                }
+            }
+        }
+        match last_error {
+            Some(err) => Err(err.into()),
+            None => Err(CoreError::DeviceNotFound(fingerprint.to_string())),
+        }
     }
 
     fn progress_fn(
@@ -630,6 +661,157 @@ fn local_file_name(remote_name: &str) -> String {
         "" | "." | ".." => "download".to_string(),
         _ => cleaned,
     }
+}
+
+/// A local name reduced to something a peer's virtual path layer accepts.
+/// Windows forbids `:` and `\` in file names, Unix does not — uploads must not
+/// fail on such names when the peer is another OS.
+fn remote_file_name(local_name: &str) -> String {
+    let name = file_name_of(local_name);
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == ':' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    match cleaned.as_str() {
+        "" | "." | ".." => "file".to_string(),
+        _ => cleaned,
+    }
+}
+
+/// Every entry of a remote directory, following the peer's pagination.
+async fn remote_entries(client: &PeerClient, path: &str) -> Result<Vec<FileEntry>, CoreError> {
+    let mut entries = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let page = client.browse(path, offset, DEFAULT_PAGE_SIZE).await?;
+        let count = page.entries.len() as u64;
+        entries.extend(page.entries);
+        offset += count;
+        if count == 0 || offset >= page.total {
+            break;
+        }
+    }
+    Ok(entries)
+}
+
+/// Every entry of a local directory, following the backend's pagination.
+async fn local_entries(vfs: &dyn Vfs, path: &str) -> Result<Vec<FileEntry>, CoreError> {
+    let mut entries = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let page = vfs.browse(path, offset, DEFAULT_PAGE_SIZE).await?;
+        let count = page.entries.len() as u64;
+        entries.extend(page.entries);
+        offset += count;
+        if count == 0 || offset >= page.total {
+            break;
+        }
+    }
+    Ok(entries)
+}
+
+/// Copy the contents of `remote_dir` into the already-created `local_dir`.
+/// Never overwrites: colliding names get a ` (n)` suffix.
+async fn download_tree(
+    client: &PeerClient,
+    vfs: &dyn Vfs,
+    remote_dir: &str,
+    local_dir: &str,
+    progress: Option<ProgressFn>,
+) -> Result<(), CoreError> {
+    let mut queue: VecDeque<(String, String)> = VecDeque::new();
+    queue.push_back((remote_dir.to_string(), local_dir.to_string()));
+    while let Some((remote_dir, local_dir)) = queue.pop_front() {
+        for entry in remote_entries(client, &remote_dir).await? {
+            let name = local_file_name(&entry.name);
+            let dest = unique_virtual_path(vfs, &local_dir, &name).await?;
+            if entry.kind == EntryKind::Directory {
+                vfs.create_dir(&dest).await?;
+                queue.push_back((entry.path, dest));
+                continue;
+            }
+            let writer = vfs.open_write(&dest, 0).await?;
+            if let Err(err) = client.download_to(&entry.path, writer, progress.clone()).await {
+                // Same rule as a single file: never leave a broken copy behind.
+                let _ = vfs.remove(&dest).await;
+                return Err(err.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copy the contents of `local_dir` into the already-created `remote_dir`.
+async fn upload_tree(
+    client: &PeerClient,
+    vfs: &dyn Vfs,
+    local_dir: &str,
+    remote_dir: &str,
+    progress: Option<ProgressFn>,
+) -> Result<(), CoreError> {
+    let mut queue: VecDeque<(String, String)> = VecDeque::new();
+    queue.push_back((local_dir.to_string(), remote_dir.to_string()));
+    while let Some((local_dir, remote_dir)) = queue.pop_front() {
+        for entry in local_entries(vfs, &local_dir).await? {
+            let name = remote_file_name(&entry.name);
+            if entry.kind == EntryKind::Directory {
+                let dest = unique_remote_path(client, &remote_dir, &name).await?;
+                client.create_dir(&dest).await?;
+                queue.push_back((entry.path, dest));
+                continue;
+            }
+            let reader = vfs.open_read(&entry.path).await?;
+            let dest = child_path(&remote_dir, &name);
+            client.upload_reader(reader, entry.size, &dest, progress.clone()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the peer has an entry at `path`. A 404 is a plain "no"; anything
+/// else (unreachable peer, 403, …) is a real error and must not be mistaken for
+/// a free name.
+async fn remote_exists(client: &PeerClient, path: &str) -> Result<bool, CoreError> {
+    match client.metadata(path).await {
+        Ok(_) => Ok(true),
+        Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Peer-side twin of [`unique_virtual_path`]: never overwrite a folder or file
+/// that already exists on the peer.
+async fn unique_remote_path(
+    client: &PeerClient,
+    dir: &str,
+    name: &str,
+) -> Result<String, CoreError> {
+    let candidate = child_path(dir, name);
+    if !remote_exists(client, &candidate).await? {
+        return Ok(candidate);
+    }
+
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, Some(extension)),
+        _ => (name, None),
+    };
+    for index in 1..10_000 {
+        let file_name = match extension {
+            Some(extension) => format!("{stem} ({index}).{extension}"),
+            None => format!("{stem} ({index})"),
+        };
+        let candidate = child_path(dir, &file_name);
+        if !remote_exists(client, &candidate).await? {
+            return Ok(candidate);
+        }
+    }
+    Ok(child_path(dir, &format!("{name}.{}", Uuid::new_v4())))
 }
 
 /// Never overwrite: `report.pdf` becomes `report (1).pdf`.

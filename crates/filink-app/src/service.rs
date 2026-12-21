@@ -24,9 +24,7 @@ pub enum Command {
     Download { fingerprint: String, remote_path: String, dest_dir: String },
     Upload { fingerprint: String, local_path: String, remote_dir: String },
     SetAlias { alias: String },
-    /// Replace the shared folder and the peer-write switch; used by the
-    /// settings dialog's "выбрать папку" flow once a folder picker is wired.
-    #[allow(dead_code)]
+    /// Replace the shared folder and the peer-write switch (settings dialog).
     SetShare { root: PathBuf, allow_writes: bool },
     Rescan,
 }

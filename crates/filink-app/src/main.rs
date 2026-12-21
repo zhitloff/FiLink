@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use rune::tok::{self, Theme, radius, type_};
 use rune::{
-    App, AppHandle, AppSpec, Color, Cursor, Cx, El, Key, KeyEvent, LineCap, ScrollSpec, Shape,
-    TextEdit, Tx, WakeKey, canvas, col, el, row, spacer, text, text_input,
+    App, AppHandle, AppSpec, Color, Cursor, Cx, El, FileDialogOptions, Key, KeyEvent, LineCap,
+    ScrollSpec, Shape, TextEdit, Tx, WakeKey, canvas, col, el, row, spacer, text, text_input,
 };
 
 use service::{Command, Response, Service, format_age, format_size, now_ms};
@@ -249,10 +249,6 @@ impl State {
         let Some(entry) = self.remote.selected_entry().cloned() else {
             return;
         };
-        if entry.kind == EntryKind::Directory {
-            self.toast("Папки пока не скачиваются — выберите файл", true);
-            return;
-        }
         self.send(Command::Download {
             fingerprint: fp,
             remote_path: entry.path,
@@ -266,13 +262,9 @@ impl State {
             return;
         };
         let Some(entry) = self.local.selected_entry().cloned() else {
-            self.toast("Выберите файл в локальной панели", true);
+            self.toast("Выберите файл или папку в локальной панели", true);
             return;
         };
-        if entry.kind == EntryKind::Directory {
-            self.toast("Папки пока не отправляются — выберите файл", true);
-            return;
-        }
         self.send(Command::Upload {
             fingerprint: fp,
             local_path: entry.path,
@@ -453,10 +445,22 @@ impl State {
                 tracing::debug!(%err, "transfer command failed");
             }
             Response::Config(Ok(config)) => {
+                let new_root = config.shared_root.display().to_string();
+                let root_changed = self
+                    .status
+                    .as_ref()
+                    .is_none_or(|st| st.root != new_root);
                 if let Some(status) = &mut self.status {
                     status.alias = config.alias;
-                    status.root = config.shared_root.display().to_string();
+                    status.root = new_root;
                     status.writable = config.allow_writes;
+                }
+                self.send(Command::Rescan);
+                if root_changed {
+                    // The local panel shows the shared folder; its old listing
+                    // belongs to the previous root. Start over at "/".
+                    self.local = Pane { path: "/".into(), loading: true, ..Pane::default() };
+                    self.send(Command::BrowseLocal { path: "/".into() });
                 }
             }
             Response::Config(Err(err)) => self.toast(err, true),
@@ -1028,19 +1032,14 @@ fn file_row(entry: &FileEntry, selected: bool, now_ms: u64, t: Theme, which: Pan
 /// they would move right now.
 fn transfer_column(s: &State, t: Theme) -> El {
     let has_device = s.selected_device.is_some();
-    let up_ready = has_device
-        && s.local
-            .selected_entry()
-            .is_some_and(|e| e.kind != EntryKind::Directory);
-    let down_ready = has_device
-        && s.remote
-            .selected_entry()
-            .is_some_and(|e| e.kind != EntryKind::Directory);
+    // Files and folders both copy: a folder goes recursively.
+    let up_ready = has_device && s.local.selected_entry().is_some();
+    let down_ready = has_device && s.remote.selected_entry().is_some();
 
     let up = copy_button(
         "upload",
         "→",
-        "Отправить выбранный файл на устройство",
+        "Отправить выбранное на устройство",
         up_ready,
         t,
         |s: &mut State| s.upload_selected(),
@@ -1048,7 +1047,7 @@ fn transfer_column(s: &State, t: Theme) -> El {
     let down = copy_button(
         "download",
         "←",
-        "Скачать выбранный файл в локальную папку",
+        "Скачать выбранное в локальную папку",
         down_ready,
         t,
         |s: &mut State| s.download_selected(),
@@ -1199,11 +1198,11 @@ fn narrow_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
         .child(copy_button(
             "narrow-copy",
             if s.mobile_tab == MobileTab::Local { "→" } else { "←" },
-            "Копировать выбранный файл",
+            "Копировать выбранное",
             s.selected_device().is_some()
                 && match s.mobile_tab {
-                    MobileTab::Local => s.local.selected_entry().is_some_and(|e| e.kind != EntryKind::Directory),
-                    MobileTab::Remote => s.remote.selected_entry().is_some_and(|e| e.kind != EntryKind::Directory),
+                    MobileTab::Local => s.local.selected_entry().is_some(),
+                    MobileTab::Remote => s.remote.selected_entry().is_some(),
                 },
             t,
             |s: &mut State| match s.mobile_tab {
@@ -1284,7 +1283,7 @@ fn settings_modal(s: &State, t: Theme) -> El {
         .key("settings-dialog")
         .role("dialog")
         .label("Настройки")
-        .w(420.0)
+        .w(440.0)
         .max_w_full()
         .padding(20.0)
         .gap(12.0)
@@ -1304,20 +1303,53 @@ fn settings_modal(s: &State, t: Theme) -> El {
         .child(text("Имя устройства").font(type_::LABEL).color(t.text_secondary))
         .child(alias_field)
         .child(
-            button("settings-save-alias", "Сохранить имя", true, t).on_press(save_alias),
+            row()
+                .w_full()
+                .justify_end()
+                .child(button("settings-save-alias", "Сохранить имя", true, t).on_press(save_alias)),
         )
         .child(el().w_full().h(1.0).fill(t.separator))
         .child(text("Открытая папка").font(type_::LABEL).color(t.text_secondary))
         .child(
-            text(root_text)
-                .font(type_::MONO_CAPTION)
-                .color(t.text)
-                .wrap(),
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .child(
+                            text(root_text)
+                                .font(type_::MONO_CAPTION)
+                                .color(t.text)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    button("settings-pick-folder", "Выбрать папку…", false, t).on_press(pick_share_folder),
+                ),
         )
+        .child(el().w_full().h(1.0).fill(t.separator))
         .child(
-            text(format!("Запись для других: {}", if writable { "включена" } else { "выключена" }))
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(text("Разрешить запись другим").font(type_::LABEL).color(t.text))
+                        .child(
+                            text("Устройства в сети смогут загружать, переименовывать и удалять файлы в открытой папке")
+                                .font(type_::LABEL)
+                                .color(t.text_secondary)
+                                .wrap(),
+                        ),
+                )
+                .child(toggle_switch("settings-writable", "Разрешить запись другим", writable, t, toggle_writes)),
         )
         .child(
             row()
@@ -1337,6 +1369,34 @@ fn settings_modal(s: &State, t: Theme) -> El {
         .child(dialog)
 }
 
+/// Pill switch in the style of the Rune "hello" example.
+fn toggle_switch(
+    key: &'static str,
+    label: &'static str,
+    on: bool,
+    t: Theme,
+    action: fn(&mut State),
+) -> El {
+    let knob = el()
+        .size(18.0, 18.0)
+        .radius(9.0)
+        .fill(t.knob)
+        .absolute(if on { 16.0 } else { 2.0 }, 2.0);
+    el()
+        .key(key)
+        .role("switch")
+        .label(label)
+        .checked(on)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .size(36.0, 22.0)
+        .radius(11.0)
+        .fill(if on { ACCENT } else { t.control_off })
+        .on_press(action)
+        .child(knob)
+}
+
 fn save_alias(s: &mut State) {
     let alias = s.alias_edit.text.trim().to_string();
     if alias.is_empty() {
@@ -1345,6 +1405,42 @@ fn save_alias(s: &mut State) {
     }
     s.send(Command::SetAlias { alias });
     s.toast("Имя сохранено", false);
+}
+
+/// Native folder picker for the shared folder; the answer arrives on a later
+/// frame and reconfigures the core through `SetShare`.
+fn pick_share_folder(s: &mut State, tx: &mut Tx) {
+    let current = s.status.as_ref().map(|st| st.root.clone());
+    let options = FileDialogOptions {
+        title: "Открытая папка".into(),
+        directory: current.map(std::path::PathBuf::from),
+        confirm_label: Some("Выбрать".into()),
+        ..Default::default()
+    };
+    tx.open_folder(options, |s: &mut State, result, _tx| match result {
+        Ok(Some(path)) => {
+            let allow_writes = s.status.as_ref().is_some_and(|st| st.writable);
+            s.send(Command::SetShare { root: path, allow_writes });
+            s.toast("Открытая папка изменена", false);
+        }
+        Ok(None) => {}
+        Err(err) => s.toast(format!("Не удалось открыть выбор папки: {err}"), true),
+    });
+}
+
+fn toggle_writes(s: &mut State) {
+    let Some(status) = &s.status else { return };
+    let root = std::path::PathBuf::from(&status.root);
+    let allow_writes = !status.writable;
+    s.send(Command::SetShare { root, allow_writes });
+    s.toast(
+        if allow_writes {
+            "Запись для других включена"
+        } else {
+            "Запись для других выключена"
+        },
+        false,
+    );
 }
 
 /// Open the settings dialog, seeding the alias field with the current name.
@@ -1530,6 +1626,24 @@ fn seed_demo(s: &mut State) {
         entry("письмо.txt", "/письмо.txt", EntryKind::File, 900, 86_400),
     ];
     s.remote.selected = Some("/архив.zip".into());
+    s.transfers = vec![
+        Transfer {
+            id: "t1".into(),
+            direction: Direction::Download,
+            path: "/архив.zip".into(),
+            done: 23_400_000,
+            total: 52_000_000,
+            status: TransferStatus::Active,
+        },
+        Transfer {
+            id: "t2".into(),
+            direction: Direction::Upload,
+            path: "/отчёт.pdf".into(),
+            done: 2_400_000,
+            total: 2_400_000,
+            status: TransferStatus::Done,
+        },
+    ];
 }
 
 fn scene_settings(s: &mut State) {
@@ -1623,6 +1737,83 @@ mod tests {
         assert_eq!(rt.state.selected_device.as_deref(), Some("fp-test"));
     }
 
+    #[test]
+    fn folders_are_copyable_too() {
+        // Selecting a folder in either pane must arm the copy buttons and not
+        // be refused by the command layer (folders are copied recursively).
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.local.selected = Some("/Документы".into());
+        state.remote.selected = Some("/Видео".into());
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Both buttons are real, enabled buttons (they carry a press handler).
+        let elements = rt.elements();
+        for key in ["upload", "download"] {
+            let el = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} button missing"));
+            assert!(!el.disabled, "{key} should be enabled for a folder");
+        }
+
+        rt.state.toast = None;
+        rt.state.upload_selected();
+        rt.state.download_selected();
+        assert!(rt.state.toast.is_none(), "folder copy must not be refused");
+    }
+
+    #[test]
+    fn changing_the_share_root_resets_the_local_pane() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        assert!(!state.local.entries.is_empty());
+        state.handle_response(Response::Config(Ok(filink_core::Config {
+            alias: "Legion-PC".into(),
+            shared_root: std::path::PathBuf::from("D:\\Files"),
+            port: 53317,
+            allow_writes: false,
+        })));
+        assert_eq!(
+            state.status.as_ref().map(|st| st.root.as_str()),
+            Some("D:\\Files")
+        );
+        assert_eq!(state.status.as_ref().map(|st| st.writable), Some(false));
+        // The old listing belonged to the previous root.
+        assert!(state.local.entries.is_empty());
+        assert_eq!(state.local.path, "/");
+        assert!(state.local.loading);
+    }
+
+    #[test]
+    fn settings_dialog_offers_folder_picker_and_write_switch() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        open_settings(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-alias").is_some());
+        assert!(rt.find("settings-pick-folder").is_some());
+        let (x, y) = rt.find("settings-writable").expect("write switch");
+        assert!(rt.state.status.as_ref().unwrap().writable);
+
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        // The switch flips the core setting through `SetShare`; until the
+        // worker answers, the toast already tells the user what happened.
+        assert!(
+            rt.state
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.text.contains("выключена")),
+            "toast: {:?}",
+            rt.state.toast
+        );
+        assert!(rt.state.status.as_ref().unwrap().writable);
+    }
+
     /// Headless end-to-end check of the UI state against the real Tokio
     /// worker: the UI's core browses a local folder, then a `Core` peer is
     /// discovered and a file is downloaded from it into the UI's own share.
@@ -1656,6 +1847,10 @@ mod tests {
         std::fs::create_dir_all(&local_share).unwrap();
         let payload = "привет, мир";
         std::fs::write(peer_share.join("hello.txt"), payload).unwrap();
+        // A nested folder on the peer for the recursive download check.
+        std::fs::create_dir_all(peer_share.join("docs").join("nested")).unwrap();
+        std::fs::write(peer_share.join("docs").join("readme.txt"), "read me").unwrap();
+        std::fs::write(peer_share.join("docs").join("nested").join("deep.txt"), "deep").unwrap();
         std::fs::write(local_share.join("local.txt"), "local file").unwrap();
 
         // The peer is a second real core (the UI never drives it). It announces
@@ -1753,20 +1948,18 @@ mod tests {
         assert!(
             wait_until(
                 &mut state,
-                &mut |s| !s.remote.loading && s.remote.entries.len() == 1,
+                &mut |s| !s.remote.loading && s.remote.entries.len() == 2,
                 Duration::from_secs(10),
             ),
             "remote browse should list the peer's folder, toast: {:?}",
             state.toast
         );
-        assert_eq!(state.remote.entries[0].name, "hello.txt");
+        assert!(state.remote.entries.iter().any(|e| e.name == "hello.txt"));
+        assert!(state.remote.entries.iter().any(|e| e.name == "docs" && e.kind == EntryKind::Directory));
 
-        // Download it into the local share root.
-        state.send(Command::Download {
-            fingerprint: fp,
-            remote_path: "/hello.txt".into(),
-            dest_dir: "/".into(),
-        });
+        // Select the file and click the "download" button, exactly as the UI does.
+        state.remote.selected = Some("/hello.txt".into());
+        state.download_selected();
         assert!(
             wait_until(
                 &mut state,
@@ -1779,6 +1972,28 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(local_share.join("hello.txt")).unwrap(),
             payload
+        );
+
+        // Now select the folder and copy it too: it must arrive recursively.
+        state.transfers.clear();
+        state.remote.selected = Some("/docs".into());
+        state.download_selected();
+        assert!(
+            wait_until(
+                &mut state,
+                &mut |s| s.transfers.iter().any(|t| t.status == TransferStatus::Done),
+                Duration::from_secs(20),
+            ),
+            "folder download should finish, transfers: {:?}",
+            state.transfers
+        );
+        assert_eq!(
+            std::fs::read_to_string(local_share.join("docs").join("readme.txt")).unwrap(),
+            "read me"
+        );
+        assert_eq!(
+            std::fs::read_to_string(local_share.join("docs").join("nested").join("deep.txt")).unwrap(),
+            "deep"
         );
 
         state.send(Command::Stop);

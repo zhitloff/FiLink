@@ -104,6 +104,93 @@ async fn transfers_between_two_cores() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Directories are copied recursively in both directions. An existing folder
+/// of the same name is never overwritten: the copy lands next to it with a
+/// ` (1)` suffix, exactly like files do.
+#[tokio::test(flavor = "multi_thread")]
+async fn folders_copy_recursively_both_ways() {
+    let base = std::env::temp_dir().join(format!("filink-e2e-dir-{}", Uuid::new_v4()));
+    let a_share = base.join("share-a");
+    let b_share = base.join("share-b");
+    std::fs::create_dir_all(&a_share).unwrap();
+    std::fs::create_dir_all(&b_share).unwrap();
+
+    let a = Core::new(base.join("a")).unwrap();
+    let b = Core::new(base.join("b")).unwrap();
+    a.set_share(a_share.clone(), true).await.unwrap();
+    b.set_share(b_share.clone(), true).await.unwrap();
+    a.set_alias("E2E-DIR-A".into()).await.unwrap();
+    b.set_alias("E2E-DIR-B".into()).await.unwrap();
+
+    // B exposes a nested folder tree.
+    let docs = b_share.join("docs");
+    std::fs::create_dir_all(docs.join("nested").join("deep")).unwrap();
+    std::fs::write(docs.join("readme.txt"), b"read me").unwrap();
+    std::fs::write(docs.join("nested").join("a.bin"), vec![1u8; 300_000]).unwrap();
+    std::fs::write(docs.join("nested").join("deep").join("b.txt"), b"deep").unwrap();
+    // A exposes a folder to upload.
+    let photos = a_share.join("photos");
+    std::fs::create_dir_all(photos.join("2026")).unwrap();
+    std::fs::write(photos.join("cover.jpg"), vec![2u8; 128 * 1024]).unwrap();
+    std::fs::write(photos.join("2026").join("party.jpg"), b"jpg").unwrap();
+
+    a.start().await.unwrap();
+    b.start().await.unwrap();
+    let b_fp = wait_for_alias(&a, "E2E-DIR-B").await;
+
+    // Download the whole folder B -> A.
+    let dest = tokio::time::timeout(Duration::from_secs(30), a.download(&b_fp, "/docs", "/"))
+        .await
+        .expect("folder download hung")
+        .expect("folder download failed");
+    assert_eq!(dest, "/docs");
+    assert_eq!(std::fs::read(a_share.join("docs").join("readme.txt")).unwrap(), b"read me");
+    assert_eq!(
+        std::fs::read(a_share.join("docs").join("nested").join("a.bin")).unwrap().len(),
+        300_000
+    );
+    assert_eq!(
+        std::fs::read(a_share.join("docs").join("nested").join("deep").join("b.txt")).unwrap(),
+        b"deep"
+    );
+
+    // Copying the same folder again must not overwrite the first copy.
+    let second = tokio::time::timeout(Duration::from_secs(30), a.download(&b_fp, "/docs", "/"))
+        .await
+        .expect("second folder download hung")
+        .expect("second folder download failed");
+    assert_eq!(second, "/docs (1)");
+    assert!(a_share.join("docs (1)").join("readme.txt").exists());
+
+    // Upload the whole folder A -> B.
+    let uploaded = tokio::time::timeout(
+        Duration::from_secs(30),
+        a.upload(&b_fp, "/photos", "/"),
+    )
+    .await
+    .expect("folder upload hung")
+    .expect("folder upload failed");
+    assert_eq!(uploaded, "/photos");
+    assert_eq!(std::fs::read(b_share.join("photos").join("cover.jpg")).unwrap().len(), 128 * 1024);
+    assert_eq!(
+        std::fs::read(b_share.join("photos").join("2026").join("party.jpg")).unwrap(),
+        b"jpg"
+    );
+    // Uploading again gets a fresh folder instead of merging into the first.
+    let uploaded_again = tokio::time::timeout(
+        Duration::from_secs(30),
+        a.upload(&b_fp, "/photos", "/"),
+    )
+    .await
+    .expect("second folder upload hung")
+    .expect("second folder upload failed");
+    assert_eq!(uploaded_again, "/photos (1)");
+
+    a.stop().await;
+    b.stop().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// `allowWrites = false` must block peers, not the local panel: the desktop
 /// still saves a downloaded file into its own shared folder.
 #[tokio::test(flavor = "multi_thread")]
