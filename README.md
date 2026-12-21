@@ -150,6 +150,12 @@ HTTP API (`/api/nfc/v1`): `GET /info`, `POST /register`, `POST /browse`,
 * macOS: `~/Library/Application Support/dev.filink.FiLink/`
 * Linux: `~/.config/filink/`
 
+Там же `filink.log` — журнал приложения: `filink.exe` собирается как GUI-программа
+и консольного окна не открывает (ни в debug, ни в release), поэтому сообщения
+пишутся в файл. Уровень задаётся переменной `RUST_LOG` (по умолчанию
+`info,filink=off,warn`). Каталог настроек можно переопределить переменной
+`FILINK_CONFIG_DIR`.
+
 ## Безопасность: текущее состояние
 
 Транспорт — **открытый HTTP** в доверенной локальной сети (как в NFC 0.1):

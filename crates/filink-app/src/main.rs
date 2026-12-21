@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// GUI-only on Windows, in debug builds too: no console window pops up next to
+// the app. Logs go to `filink.log` in the config folder instead of stderr.
+#![windows_subsystem = "windows"]
 
 //! FiLink — LAN file commander.
 //!
@@ -2344,13 +2346,38 @@ fn spec() -> AppSpec<State> {
     }
 }
 
-fn main() {
+/// Route `tracing` output to `filink.log` next to `config.json`. The app is a
+/// Windows-subsystem program (never has a console), so the file is where to
+/// look when something goes wrong. `RUST_LOG` still controls the filter; a
+/// log over 1 MiB is cleared at startup.
+fn init_logging() {
+    let dir = service::default_config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("filink.log");
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 1 << 20) {
+        let _ = std::fs::write(&path, b"");
+    }
+    // The writer below opens the file lazily on the first event; touch it now
+    // so the log is always there to look at.
+    let _ = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+    let make = move || -> Box<dyn std::io::Write> {
+        match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => Box::new(file),
+            Err(_) => Box::new(std::io::sink()),
+        }
+    };
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,filink=off,warn")),
         )
+        .with_ansi(false)
+        .with_writer(make)
         .try_init();
+}
+
+fn main() {
+    init_logging();
 
     let app = App::new(spec());
     let handle = app.handle();
