@@ -86,12 +86,30 @@ struct Pane {
     total: u64,
     loading: bool,
     selected: Option<String>,
+    /// Folder history for the Back / Forward buttons (and Alt+Left/Right).
+    history_back: Vec<String>,
+    history_forward: Vec<String>,
+}
+
+/// The pane whose path is being typed into the path bar.
+struct PathEdit {
+    side: OpSide,
+    edit: TextEdit,
 }
 
 impl Pane {
-    fn selected_entry(&self) -> Option<&FileEntry> {
+    /// Entries that should be shown in the list. Hidden entries are only
+    /// returned when the user turned the "show hidden" toggle on.
+    fn visible_entries(&self, show_hidden: bool) -> impl Iterator<Item = &FileEntry> {
+        self.entries
+            .iter()
+            .filter(move |entry| show_hidden || !entry.hidden)
+    }
+
+    fn selected_entry(&self, show_hidden: bool) -> Option<&FileEntry> {
         let path = self.selected.as_deref()?;
-        self.entries.iter().find(|e| e.path == path)
+        self.visible_entries(show_hidden)
+            .find(|e| e.path == path)
     }
 
     fn select(&mut self, path: &str) {
@@ -110,7 +128,7 @@ enum MobileTab {
 }
 
 /// Which pane a file operation applies to.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpSide {
     Local,
     Remote,
@@ -145,6 +163,12 @@ struct State {
     local: Pane,
     remote: Pane,
     mobile_tab: MobileTab,
+    /// Whether hidden files and folders are shown in both panes. Off by default.
+    show_hidden: bool,
+    /// Pane that receives Backspace / Alt+Left / Alt+Right / Ctrl+L.
+    active_side: OpSide,
+    /// Inline path editor replacing the breadcrumbs of one pane.
+    path_edit: Option<PathEdit>,
 
     transfers: Vec<Transfer>,
     /// Monotonic counter for transfer ids started from this UI.
@@ -175,6 +199,9 @@ impl State {
             local: Pane { path: "/".into(), ..Pane::default() },
             remote: Pane { path: "/".into(), ..Pane::default() },
             mobile_tab: MobileTab::Local,
+            show_hidden: false,
+            active_side: OpSide::Local,
+            path_edit: None,
             transfers: Vec::new(),
             transfer_seq: 0,
             toast: None,
@@ -251,6 +278,7 @@ impl State {
             path: "/".into(),
         });
         self.mobile_tab = MobileTab::Remote;
+        self.active_side = OpSide::Remote;
     }
 
     fn leave_device(&mut self) {
@@ -258,9 +286,52 @@ impl State {
         self.remote = Pane { path: "/".into(), ..Pane::default() };
     }
 
+    /// Flip the "show hidden" toggle and drop selections that just became
+    /// invisible so file operations cannot target an unseen entry.
+    fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        if !self.show_hidden {
+            if self.local.selected_entry(true).is_some_and(|e| e.hidden) {
+                self.local.selected = None;
+            }
+            if self.remote.selected_entry(true).is_some_and(|e| e.hidden) {
+                self.remote.selected = None;
+            }
+        }
+    }
+
+    /// User-initiated local navigation: records the old folder in history so
+    /// Back / Forward work like in a file manager.
+    fn navigate_local(&mut self, path: &str) {
+        self.active_side = OpSide::Local;
+        if self.local.path != path {
+            self.local.history_back.push(self.local.path.clone());
+            if self.local.history_back.len() > 100 {
+                self.local.history_back.remove(0);
+            }
+            self.local.history_forward.clear();
+        }
+        self.load_local(path);
+    }
+
+    fn navigate_remote(&mut self, path: &str) {
+        if self.selected_device.is_none() {
+            return;
+        }
+        self.active_side = OpSide::Remote;
+        if self.remote.path != path {
+            self.remote.history_back.push(self.remote.path.clone());
+            if self.remote.history_back.len() > 100 {
+                self.remote.history_back.remove(0);
+            }
+            self.remote.history_forward.clear();
+        }
+        self.load_remote(path);
+    }
+
     fn local_up(&mut self) {
         let Some(parent) = self.local.parent.clone() else { return };
-        self.load_local(&parent);
+        self.navigate_local(&parent);
     }
 
     fn load_local(&mut self, path: &str) {
@@ -270,7 +341,7 @@ impl State {
 
     fn remote_up(&mut self) {
         let Some(parent) = self.remote.parent.clone() else { return };
-        self.load_remote(&parent);
+        self.navigate_remote(&parent);
     }
 
     fn load_remote(&mut self, path: &str) {
@@ -279,20 +350,106 @@ impl State {
         self.send(Command::BrowsePeer { fingerprint: fp, path: path.to_string() });
     }
 
+    fn local_back(&mut self) {
+        let Some(prev) = self.local.history_back.pop() else { return };
+        self.active_side = OpSide::Local;
+        let current = self.local.path.clone();
+        self.local.history_forward.push(current);
+        self.load_local(&prev);
+    }
+
+    fn local_forward(&mut self) {
+        let Some(next) = self.local.history_forward.pop() else { return };
+        self.active_side = OpSide::Local;
+        let current = self.local.path.clone();
+        self.local.history_back.push(current);
+        self.load_local(&next);
+    }
+
+    fn remote_back(&mut self) {
+        if self.selected_device.is_none() {
+            return;
+        }
+        let Some(prev) = self.remote.history_back.pop() else { return };
+        self.active_side = OpSide::Remote;
+        let current = self.remote.path.clone();
+        self.remote.history_forward.push(current);
+        self.load_remote(&prev);
+    }
+
+    fn remote_forward(&mut self) {
+        if self.selected_device.is_none() {
+            return;
+        }
+        let Some(next) = self.remote.history_forward.pop() else { return };
+        self.active_side = OpSide::Remote;
+        let current = self.remote.path.clone();
+        self.remote.history_back.push(current);
+        self.load_remote(&next);
+    }
+
+    fn active_back(&mut self) {
+        match self.active_side {
+            OpSide::Local => self.local_back(),
+            OpSide::Remote => self.remote_back(),
+        }
+    }
+
+    fn active_forward(&mut self) {
+        match self.active_side {
+            OpSide::Local => self.local_forward(),
+            OpSide::Remote => self.remote_forward(),
+        }
+    }
+
+    fn active_up(&mut self) {
+        match self.active_side {
+            OpSide::Local => self.local_up(),
+            OpSide::Remote => self.remote_up(),
+        }
+    }
+
+    fn start_path_edit(&mut self, side: OpSide) {
+        if side == OpSide::Remote && self.selected_device.is_none() {
+            return;
+        }
+        self.active_side = side;
+        let current = self.side_pane(side).path.clone();
+        let mut edit = TextEdit::default();
+        edit.replace_text(current);
+        self.path_edit = Some(PathEdit { side, edit });
+    }
+
+    /// Apply the typed path: absolute (`/docs`), relative (`docs`, `../docs`)
+    /// and `..` are understood, with `/` and `\` both accepted.
+    fn submit_path(&mut self) {
+        let Some(pane_edit) = self.path_edit.take() else { return };
+        let current = self.side_pane(pane_edit.side).path.clone();
+        match resolve_typed_path(&current, &pane_edit.edit.text) {
+            Ok(path) => match pane_edit.side {
+                OpSide::Local => self.navigate_local(&path),
+                OpSide::Remote => self.navigate_remote(&path),
+            },
+            Err(err) => self.toast(format!("Не удалось открыть папку: {err}"), true),
+        }
+    }
+
     /// Single click / tap: select; double click or Enter: open. Directories
     /// are always opened on a single activation as well, which is the tap
     /// behaviour on touch devices.
     fn activate_local(&mut self, entry: &FileEntry) {
+        self.active_side = OpSide::Local;
         if entry.kind == EntryKind::Directory {
-            self.load_local(&entry.path);
+            self.navigate_local(&entry.path);
         } else {
             self.local.selected = Some(entry.path.clone());
         }
     }
 
     fn activate_remote(&mut self, entry: &FileEntry) {
+        self.active_side = OpSide::Remote;
         if entry.kind == EntryKind::Directory {
-            self.load_remote(&entry.path);
+            self.navigate_remote(&entry.path);
         } else {
             self.remote.selected = Some(entry.path.clone());
         }
@@ -328,7 +485,7 @@ impl State {
             self.toast("Сначала выберите устройство", true);
             return;
         };
-        let Some(entry) = self.remote.selected_entry().cloned() else {
+        let Some(entry) = self.remote.selected_entry(self.show_hidden).cloned() else {
             return;
         };
         let dest_dir = self.local.path.clone();
@@ -351,7 +508,7 @@ impl State {
             self.toast("Сначала выберите устройство", true);
             return;
         };
-        let Some(entry) = self.local.selected_entry().cloned() else {
+        let Some(entry) = self.local.selected_entry(self.show_hidden).cloned() else {
             self.toast("Выберите файл или папку в локальной панели", true);
             return;
         };
@@ -434,7 +591,11 @@ impl State {
 
     /// Open the rename dialog for the selected entry.
     fn open_rename(&mut self, side: OpSide) {
-        let Some(entry) = self.side_pane(side).selected_entry().cloned() else {
+        let Some(entry) = self
+            .side_pane(side)
+            .selected_entry(self.show_hidden)
+            .cloned()
+        else {
             return;
         };
         if side == OpSide::Remote && self.selected_device.is_none() {
@@ -487,7 +648,11 @@ impl State {
 
     /// Ask for confirmation before deleting the selected entry.
     fn ask_delete(&mut self, side: OpSide) {
-        let Some(entry) = self.side_pane(side).selected_entry().cloned() else {
+        let Some(entry) = self
+            .side_pane(side)
+            .selected_entry(self.show_hidden)
+            .cloned()
+        else {
             return;
         };
         if side == OpSide::Remote && self.selected_device.is_none() {
@@ -792,6 +957,55 @@ impl State {
     }
 }
 
+/// Resolve what the user typed in the path bar into an absolute virtual path.
+///
+/// Absolute input (`/docs`) starts at the root, anything else is relative to
+/// `current`; `..` climbs one level and `.` / empty parts are ignored. Both
+/// `/` and `\` work as separators.
+fn resolve_typed_path(current: &str, input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("путь не указан".to_string());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut segments: Vec<String> = if normalized.starts_with('/') {
+        Vec::new()
+    } else {
+        current
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    for part in normalized.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other.to_string()),
+        }
+    }
+    let joined = if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+    filink_protocol::normalize_virtual_path(&joined).map_err(|err| err.to_string())
+}
+
+/// Clickable path segments: `("/", "/")`, `("docs", "/docs")`, ...
+fn path_segments(path: &str) -> Vec<(String, String)> {
+    let mut out = vec![("/".to_string(), "/".to_string())];
+    let mut prefix = String::new();
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        prefix.push('/');
+        prefix.push_str(part);
+        out.push((part.to_string(), prefix.clone()));
+    }
+    out
+}
+
 /// Turn the worker's error strings into something a person can act on.
 fn friendly_error(err: &str) -> String {
     if err.contains("403") || err.contains("forbidden") || err.contains("permission denied") {
@@ -824,6 +1038,9 @@ fn setup(state: &mut State, _waker: rune::Waker) {
     }
     let config_dir = service::default_config_dir();
     state.service = Some(Service::start(config_dir));
+    // Load the shared folder right away; without this the local pane stays
+    // empty until the user presses "Обновить".
+    state.load_local("/");
 }
 
 fn poll(state: &mut State, _now: f64, tx: &mut Tx) -> bool {
@@ -854,14 +1071,46 @@ fn poll(state: &mut State, _now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let modal = state.prompt.is_some() || state.confirm_delete.is_some() || state.settings_open;
+
     if ev.mods.cmd || ev.mods.ctrl {
         if ev.key == Key::Function(5) {
             state.refresh();
             return true;
         }
+        if ev.is_command('l') && !modal {
+            state.start_path_edit(state.active_side);
+            return true;
+        }
         return false;
     }
+
+    // Total Commander style navigation in the active pane.
+    if !modal && !tx.text_focused() {
+        let plain = !ev.mods.shift && !ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.logo;
+        if ev.mods.alt && matches!(ev.key, Key::Left) {
+            state.active_back();
+            return true;
+        }
+        if ev.mods.alt && matches!(ev.key, Key::Right) {
+            state.active_forward();
+            return true;
+        }
+        if plain && ev.key == Key::Backspace {
+            state.active_up();
+            return true;
+        }
+        if matches!(ev.key, Key::BrowserBack) {
+            state.active_back();
+            return true;
+        }
+        if matches!(ev.key, Key::BrowserForward) {
+            state.active_forward();
+            return true;
+        }
+    }
+
     match ev.key {
         Key::Escape if state.prompt.is_some() => {
             state.prompt = None;
@@ -873,6 +1122,11 @@ fn on_key(state: &mut State, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Escape if state.settings_open => {
             state.settings_open = false;
+            true
+        }
+        Key::Escape if state.path_edit.is_some() => {
+            state.path_edit = None;
+            tx.blur();
             true
         }
         Key::Function(5) => {
@@ -1121,10 +1375,29 @@ fn devices_strip(s: &State, _cx: &mut Cx<State>, t: Theme) -> El {
         }
     }
 
-    strip.child(spacer().shrink()).child(
-        button("refresh", "Обновить", false, t)
-            .on_press(|s: &mut State| s.refresh()),
-    )
+    strip
+        .child(spacer().shrink())
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text("Скрытые")
+                        .font(type_::LABEL)
+                        .color(t.text_secondary),
+                )
+                .child(toggle_switch(
+                    "toggle-hidden",
+                    "Показывать скрытые файлы и папки",
+                    s.show_hidden,
+                    t,
+                    |s: &mut State| s.toggle_hidden(),
+                )),
+        )
+        .child(
+            button("refresh", "Обновить", false, t)
+                .on_press(|s: &mut State| s.refresh()),
+        )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1156,11 +1429,37 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
         }
     };
 
+    let side = match which {
+        Panel::Local => OpSide::Local,
+        Panel::Remote => OpSide::Remote,
+    };
     let can_up = pane.parent.is_some();
+    let back = icon_button(
+        if which == Panel::Local { "local-back" } else { "remote-back" },
+        icon_arrow_left(t.text_secondary),
+        "Назад (Alt+←)",
+        t,
+        move |s: &mut State, _| match which {
+            Panel::Local => s.local_back(),
+            Panel::Remote => s.remote_back(),
+        },
+    )
+    .disabled(pane.history_back.is_empty());
+    let forward = icon_button(
+        if which == Panel::Local { "local-forward" } else { "remote-forward" },
+        icon_arrow_right(t.text_secondary),
+        "Вперёд (Alt+→)",
+        t,
+        move |s: &mut State, _| match which {
+            Panel::Local => s.local_forward(),
+            Panel::Remote => s.remote_forward(),
+        },
+    )
+    .disabled(pane.history_forward.is_empty());
     let up = icon_button(
         if which == Panel::Local { "local-up" } else { "remote-up" },
         icon_arrow_up(t.text_secondary),
-        "На уровень выше",
+        "На уровень выше (Backspace)",
         t,
         move |s: &mut State, _| match which {
             Panel::Local => s.local_up(),
@@ -1173,7 +1472,7 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
         .w_full()
         .h(42.0)
         .px(12.0)
-        .gap(8.0)
+        .gap(4.0)
         .center_y()
         .child(
             col()
@@ -1188,30 +1487,11 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
                         .truncate(),
                 ),
         )
+        .child(back)
+        .child(forward)
         .child(up);
 
-    let path_label = if which == Panel::Remote && s.selected_device().is_none() {
-        "—".to_string()
-    } else {
-        pane.path.clone()
-    };
-    let pathbar = row()
-        .w_full()
-        .h(28.0)
-        .px(12.0)
-        .center_y()
-        .fill(t.card.alpha(0.6))
-        .border(1.0, t.separator)
-        .child(
-            text(path_label)
-                .font(type_::MONO_CAPTION)
-                .color(if which == Panel::Remote && s.selected_device().is_none() {
-                    t.text_secondary
-                } else {
-                    ACCENT
-                })
-                .truncate(),
-        );
+    let pathbar = path_bar(s, which, side, pane, t);
 
     let body = pane_list(s, which, pane, t);
 
@@ -1226,7 +1506,14 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
         .min_w(0.0)
         .radius(radius::LG)
         .fill(t.card)
-        .border(1.0, t.card_border)
+        .border(
+            1.0,
+            if s.active_side == side {
+                ACCENT.alpha(0.45)
+            } else {
+                t.card_border
+            },
+        )
         .clip_rounded(radius::LG)
         .child(header)
         .child(pathbar)
@@ -1241,6 +1528,135 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
     card
 }
 
+/// Breadcrumb path bar with an inline editor (click the pencil / Ctrl+L).
+fn path_bar(s: &State, which: Panel, side: OpSide, pane: &Pane, t: Theme) -> El {
+    let editable = which == Panel::Local || s.selected_device().is_some();
+    let editing = s.path_edit.as_ref().filter(|edit| edit.side == side);
+
+    let base = row()
+        .key(format!(
+            "{}-pathbar",
+            if which == Panel::Local { "local" } else { "remote" }
+        ))
+        .w_full()
+        .h(32.0)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .fill(t.card.alpha(0.6))
+        .border(1.0, t.separator);
+
+    if let Some(pane_edit) = editing {
+        let input_key = if which == Panel::Local {
+            "local-path-input"
+        } else {
+            "remote-path-input"
+        };
+        let input = text_input(&pane_edit.edit, type_::MONO_CAPTION)
+            .key(input_key)
+            .label("Путь")
+            .single_line()
+            .autofocus()
+            .select_all_on_focus(true)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .h(24.0)
+            .px(6.0)
+            .radius(radius::SM)
+            .fill(t.bg)
+            .border(1.0, ACCENT.alpha(0.6))
+            .focus_border(ACCENT)
+            .on_edit(|s: &mut State| {
+                &mut s.path_edit.as_mut().expect("path editor").edit
+            })
+            .on_submit(|s: &mut State, tx: &mut Tx| {
+                s.submit_path();
+                tx.blur();
+            })
+            .on_escape(|s: &mut State, tx: &mut Tx| {
+                if s.path_edit.is_some() {
+                    s.path_edit = None;
+                    tx.blur();
+                }
+            });
+        return base.child(input);
+    }
+
+    let mut crumbs = row()
+        .key("crumbs")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(1.0)
+        .center_y();
+    if !editable {
+        crumbs = crumbs.child(
+            text("—")
+                .font(type_::MONO_CAPTION)
+                .color(t.text_secondary),
+        );
+    } else {
+        for (index, (label, prefix)) in path_segments(&pane.path).into_iter().enumerate() {
+            if index > 0 {
+                crumbs = crumbs.child(
+                    text("›")
+                        .font(type_::MONO_CAPTION)
+                        .color(t.text_secondary),
+                );
+            }
+            let is_current = prefix == pane.path;
+            let target = prefix.clone();
+            let crumb = el()
+                .key(format!(
+                    "{}-crumb-{index}",
+                    if which == Panel::Local { "local" } else { "remote" }
+                ))
+                .role("button")
+                .label(format!("Перейти в {prefix}"))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .h(22.0)
+                .px(5.0)
+                .center()
+                .radius(radius::SM)
+                .hover_fill(t.hover)
+                .press_fill(t.press)
+                .on_press(move |s: &mut State| match which {
+                    Panel::Local => s.navigate_local(&target),
+                    Panel::Remote => s.navigate_remote(&target),
+                })
+                .child(
+                    text(label)
+                        .font(type_::MONO_CAPTION)
+                        .color(if is_current { ACCENT } else { t.text })
+                        .truncate()
+                        .max_w(140.0),
+                );
+            crumbs = crumbs.child(crumb);
+        }
+    }
+
+    let bar = base.child(crumbs);
+    if editable {
+        let edit_key = if which == Panel::Local {
+            "local-path-edit"
+        } else {
+            "remote-path-edit"
+        };
+        bar.child(mini_icon_button(
+            edit_key,
+            icon_edit(t.text_secondary),
+            "Ввести путь (Ctrl+L)",
+            t,
+            move |s: &mut State, _| s.start_path_edit(side),
+        ))
+    } else {
+        bar
+    }
+}
+
 fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
     let side = if which == Panel::Local { OpSide::Local } else { OpSide::Remote };
     let empty = if which == Panel::Local {
@@ -1250,6 +1666,7 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
     } else {
         "Папка пуста"
     };
+    let visible_count = pane.visible_entries(s.show_hidden).count();
 
     let body: El = if pane.loading && pane.entries.is_empty() {
         col()
@@ -1259,7 +1676,7 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
             .min_h(0.0)
             .center()
             .child(text("Загрузка…").font(type_::BODY).color(t.text_secondary))
-    } else if pane.entries.is_empty() {
+    } else if visible_count == 0 && pane.parent.is_none() {
         col()
             .key("empty")
             .w_full()
@@ -1271,12 +1688,31 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
     } else {
         let now = now_ms();
         let mut list = col().key(format!("list-{}", pane.path)).w_full().gap(1.0);
-        for entry in &pane.entries {
+        // Total Commander style "[..]" row at the top: one click goes to
+        // the parent folder, even when the current folder is empty.
+        if pane.parent.is_some() {
+            list = list.child(parent_row(which, t).on_press(move |s: &mut State| match which {
+                Panel::Local => s.local_up(),
+                Panel::Remote => s.remote_up(),
+            }));
+        }
+        if visible_count == 0 {
+            list = list.child(
+                col()
+                    .key("empty")
+                    .w_full()
+                    .py(24.0)
+                    .center()
+                    .child(text(empty).font(type_::BODY).color(t.text_secondary)),
+            );
+        }
+        for entry in pane.visible_entries(s.show_hidden) {
             let selected = pane.selected.as_deref() == Some(entry.path.as_str());
             let path = entry.path.clone();
             let row_el = file_row(entry, selected, now, t, which)
                 .on_press(move |s: &mut State| match which {
                     Panel::Local => {
+                        s.active_side = OpSide::Local;
                         let entry = s.local.entries.iter().find(|e| e.path == path).cloned();
                         match entry {
                             Some(e) if e.kind != EntryKind::Directory => s.local.select(&e.path),
@@ -1285,6 +1721,7 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
                         }
                     }
                     Panel::Remote => {
+                        s.active_side = OpSide::Remote;
                         let entry = s.remote.entries.iter().find(|e| e.path == path).cloned();
                         match entry {
                             Some(e) if e.kind != EntryKind::Directory => s.remote.select(&e.path),
@@ -1307,7 +1744,12 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
     // Footer: object count on the left, file operations on the right. The
     // remote pane cannot mutate anything until a device is chosen.
     let can_mutate = which == Panel::Local || s.selected_device.is_some();
-    let has_selection = pane.selected_entry().is_some();
+    let has_selection = pane.selected_entry(s.show_hidden).is_some();
+    let object_count = if s.show_hidden {
+        pane.total
+    } else {
+        visible_count as u64
+    };
     let mkdir = compact_button(
         if which == Panel::Local { "local-mkdir" } else { "remote-mkdir" },
         "＋ Папка",
@@ -1343,7 +1785,7 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
         .border(1.0, t.separator)
         .child(
             el().pl(4.0).child(
-                text(format!("{} объектов", pane.total))
+                text(format!("{object_count} объектов"))
                     .font(type_::LABEL)
                     .color(t.text_secondary),
             ),
@@ -1396,6 +1838,36 @@ fn compact_button(
     } else {
         base.disabled(true).opacity(0.6)
     }
+}
+
+/// The "[..]" row at the top of a listing (parent folder, like Total Commander).
+fn parent_row(which: Panel, t: Theme) -> El {
+    row()
+        .key(if which == Panel::Local { "l-parent" } else { "r-parent" })
+        .role("button")
+        .label("На уровень выше")
+        .help("На уровень выше (Backspace)")
+        .focusable(true)
+        .focus_on_press()
+        .press_on_return()
+        .selectable(false)
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .hover_fill(t.hover)
+        .press_fill(t.press)
+        .child(icon_arrow_up(t.text_secondary))
+        .child(
+            text("[..]")
+                .font(type_::BODY)
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
 }
 
 fn file_row(entry: &FileEntry, selected: bool, now_ms: u64, t: Theme, which: Panel) -> El {
@@ -1456,8 +1928,8 @@ fn file_row(entry: &FileEntry, selected: bool, now_ms: u64, t: Theme, which: Pan
 fn transfer_column(s: &State, t: Theme) -> El {
     let has_device = s.selected_device.is_some();
     // Files and folders both copy: a folder goes recursively.
-    let up_ready = has_device && s.local.selected_entry().is_some();
-    let down_ready = has_device && s.remote.selected_entry().is_some();
+    let up_ready = has_device && s.local.selected_entry(s.show_hidden).is_some();
+    let down_ready = has_device && s.remote.selected_entry(s.show_hidden).is_some();
 
     let up = copy_button(
         "upload",
@@ -1669,9 +2141,11 @@ fn narrow_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
         .center_y()
         .child(tab_button("tab-local", "Локально", s.mobile_tab == MobileTab::Local, t, |s: &mut State| {
             s.mobile_tab = MobileTab::Local;
+            s.active_side = OpSide::Local;
         }))
         .child(tab_button("tab-remote", "Удалённое", s.mobile_tab == MobileTab::Remote, t, |s: &mut State| {
             s.mobile_tab = MobileTab::Remote;
+            s.active_side = OpSide::Remote;
         }))
         .child(spacer().shrink())
         .child(copy_button(
@@ -1680,8 +2154,8 @@ fn narrow_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
             "Копировать выбранное",
             s.selected_device().is_some()
                 && match s.mobile_tab {
-                    MobileTab::Local => s.local.selected_entry().is_some(),
-                    MobileTab::Remote => s.remote.selected_entry().is_some(),
+                    MobileTab::Local => s.local.selected_entry(s.show_hidden).is_some(),
+                    MobileTab::Remote => s.remote.selected_entry(s.show_hidden).is_some(),
                 },
             t,
             |s: &mut State| match s.mobile_tab {
@@ -2153,6 +2627,31 @@ fn icon_button(
         .child(icon)
 }
 
+/// Small icon button for tight rows such as the path bar.
+fn mini_icon_button(
+    key: &'static str,
+    icon: El,
+    label: &'static str,
+    t: Theme,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .size(24.0, 24.0)
+        .center()
+        .radius(radius::SM)
+        .hover_fill(t.hover)
+        .press_fill(t.press)
+        .on_press(action)
+        .child(icon)
+}
+
 // ----- vector icons (16 px viewBox) ----------------------------------------
 
 fn stroke_icon(d: &str, size: f32, color: Color) -> El {
@@ -2168,6 +2667,18 @@ fn icon_settings(color: Color) -> El {
 
 fn icon_arrow_up(color: Color) -> El {
     stroke_icon("M8 13V3M4 7l4-4 4 4", 16.0, color)
+}
+
+fn icon_arrow_left(color: Color) -> El {
+    stroke_icon("M10 3L5 8l5 5", 16.0, color)
+}
+
+fn icon_arrow_right(color: Color) -> El {
+    stroke_icon("M6 3l5 5-5 5", 16.0, color)
+}
+
+fn icon_edit(color: Color) -> El {
+    stroke_icon("M3 13l.8-3.2L10.6 3l2.4 2.4-6.8 6.8L3 13zM9.4 4.2l2.4 2.4", 14.0, color)
 }
 
 /// Circular arrow: retry / resume.
@@ -2580,6 +3091,185 @@ mod tests {
         assert_eq!(rt.state.prompt_edit.text, "отчёт.pdf");
         click(&mut rt, "prompt-cancel");
         assert!(rt.state.prompt.is_none());
+    }
+
+    #[test]
+    fn typed_paths_resolve_absolute_relative_and_parent() {
+        assert_eq!(resolve_typed_path("/", "/docs/Фото").unwrap(), "/docs/Фото");
+        assert_eq!(resolve_typed_path("/docs", "Фото").unwrap(), "/docs/Фото");
+        assert_eq!(resolve_typed_path("/docs/Фото", "..").unwrap(), "/docs");
+        assert_eq!(resolve_typed_path("/docs", r"..\Фото").unwrap(), "/Фото");
+        assert_eq!(resolve_typed_path("/docs", "../../..").unwrap(), "/");
+        assert_eq!(resolve_typed_path("/docs", "  ./a//b/  ").unwrap(), "/docs/a/b");
+        assert!(resolve_typed_path("/docs", "   ").is_err());
+        assert!(resolve_typed_path("/docs", "bad:name").is_err());
+    }
+
+    #[test]
+    fn breadcrumb_segments_cover_every_level() {
+        let segments = path_segments("/Документы/Фото");
+        let labels: Vec<&str> = segments.iter().map(|(label, _)| label.as_str()).collect();
+        let paths: Vec<&str> = segments.iter().map(|(_, path)| path.as_str()).collect();
+        assert_eq!(labels, vec!["/", "Документы", "Фото"]);
+        assert_eq!(paths, vec!["/", "/Документы", "/Документы/Фото"]);
+    }
+
+    #[test]
+    fn back_and_forward_walk_the_local_history() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.navigate_local("/Документы");
+        assert_eq!(state.local.history_back, vec!["/"]);
+        assert!(state.local.history_forward.is_empty());
+
+        let page = |path: &str| {
+            Response::Local(Ok(filink_protocol::BrowseResponse {
+                path: path.into(),
+                parent: filink_protocol::parent_of(path),
+                entries: Vec::new(),
+                total: 0,
+                offset: 0,
+                limit: filink_protocol::DEFAULT_PAGE_SIZE,
+            }))
+        };
+        state.handle_response(page("/Документы"));
+        assert_eq!(state.local.path, "/Документы");
+
+        state.local_back();
+        assert!(state.local.history_back.is_empty());
+        assert_eq!(state.local.history_forward, vec!["/Документы"]);
+        state.handle_response(page("/"));
+        assert_eq!(state.local.path, "/");
+
+        state.local_forward();
+        assert_eq!(state.local.history_back, vec!["/"]);
+        assert!(state.local.history_forward.is_empty());
+    }
+
+    #[test]
+    fn path_bar_switches_to_an_inline_editor() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("local-path-edit").is_some());
+        assert!(rt.find("local-crumb-0").is_some());
+
+        click(&mut rt, "local-path-edit");
+        assert!(rt.state.path_edit.is_some());
+        rt.frame(0.0);
+        assert!(rt.find("local-path-input").is_some());
+
+        // Escape closes the editor without navigating.
+        rt.key(rune::KeyEvent { key: Key::Escape, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.path_edit.is_none());
+    }
+
+    #[test]
+    fn parent_row_goes_one_folder_up() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.local.path = "/Документы".into();
+        state.local.parent = Some("/".into());
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("l-parent").is_some());
+        assert!(rt.find("r-parent").is_none(), "root has no parent row");
+
+        click(&mut rt, "l-parent");
+        assert_eq!(rt.state.active_side, OpSide::Local);
+        assert_eq!(rt.state.local.history_back, vec!["/Документы"]);
+        assert!(rt.state.local.loading);
+    }
+
+    #[test]
+    fn parent_row_shows_in_an_empty_folder() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.local.path = "/Документы".into();
+        state.local.parent = Some("/".into());
+        state.local.entries.clear();
+        state.local.total = 0;
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("l-parent").is_some());
+    }
+
+    #[test]
+    fn hidden_entries_are_filtered_by_default_and_toggle_shows_them() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut hidden_local = state.local.entries[0].clone();
+        hidden_local.name = ".secret".into();
+        hidden_local.path = "/.secret".into();
+        hidden_local.hidden = true;
+        state.local.entries.push(hidden_local);
+        state.local.total = state.local.entries.len() as u64;
+        let mut hidden_remote = state.remote.entries[0].clone();
+        hidden_remote.name = ".config".into();
+        hidden_remote.path = "/.config".into();
+        hidden_remote.hidden = true;
+        state.remote.entries.push(hidden_remote);
+        state.remote.total = state.remote.entries.len() as u64;
+
+        assert!(!state.show_hidden, "hidden entries are off by default");
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("l-/Документы").is_some());
+        assert!(rt.find("r-/Видео").is_some());
+        assert!(rt.find("l-/.secret").is_none());
+        assert!(rt.find("r-/.config").is_none());
+        assert!(rt.find("toggle-hidden").is_some());
+
+        click(&mut rt, "toggle-hidden");
+        assert!(rt.state.show_hidden);
+        assert!(rt.find("l-/.secret").is_some());
+        assert!(rt.find("r-/.config").is_some());
+
+        click(&mut rt, "toggle-hidden");
+        assert!(!rt.state.show_hidden);
+        assert!(rt.find("l-/.secret").is_none());
+        assert!(rt.find("r-/.config").is_none());
+    }
+
+    #[test]
+    fn hiding_hidden_entries_clears_their_selection() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.show_hidden = true;
+        let mut hidden = state.local.entries[0].clone();
+        hidden.name = ".secret".into();
+        hidden.path = "/.secret".into();
+        hidden.hidden = true;
+        state.local.entries.push(hidden);
+        state.local.selected = Some("/.secret".into());
+
+        state.toggle_hidden();
+        assert!(!state.show_hidden);
+        assert_eq!(state.local.selected, None);
+        assert!(state.local.selected_entry(state.show_hidden).is_none());
+
+        // Even a stale hidden selection cannot be renamed while hidden.
+        state.local.selected = Some("/.secret".into());
+        state.open_rename(OpSide::Local);
+        assert!(state.prompt.is_none());
+    }
+
+    #[test]
+    fn folder_with_only_hidden_entries_looks_empty_by_default() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut hidden = state.local.entries[0].clone();
+        hidden.name = ".secret".into();
+        hidden.path = "/.secret".into();
+        hidden.hidden = true;
+        state.local.entries = vec![hidden];
+        state.local.total = 1;
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("l-/.secret").is_none());
+        assert!(rt.find("empty").is_some());
     }
 
     #[test]

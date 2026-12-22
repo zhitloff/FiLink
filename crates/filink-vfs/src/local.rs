@@ -333,6 +333,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn marks_dot_entries_as_hidden() {
+        let root = temp_root("hidden");
+        std::fs::write(root.join(".secret"), b"x").unwrap();
+        std::fs::create_dir(root.join(".hidden-dir")).unwrap();
+
+        let vfs = LocalVfs::new(&root).unwrap();
+        let page = vfs.browse("/", 0, 10).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert!(page.entries.iter().all(|entry| entry.hidden));
+    }
+
+    #[tokio::test]
     async fn rejects_traversal() {
         let root = temp_root("traversal");
         let vfs = LocalVfs::new(&root).unwrap();
