@@ -93,7 +93,7 @@ impl LocalVfs {
     }
 }
 
-fn map_io(err: io::Error) -> VfsError {
+pub(crate) fn map_io(err: io::Error) -> VfsError {
     use io::ErrorKind::*;
     match err.kind() {
         NotFound => VfsError::NotFound,
@@ -104,7 +104,7 @@ fn map_io(err: io::Error) -> VfsError {
     }
 }
 
-fn modified_ms(metadata: &std::fs::Metadata) -> Option<u64> {
+pub(crate) fn modified_ms(metadata: &std::fs::Metadata) -> Option<u64> {
     metadata
         .modified()
         .ok()
@@ -113,17 +113,17 @@ fn modified_ms(metadata: &std::fs::Metadata) -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn is_hidden(name: &str, metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_hidden(name: &str, metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     name.starts_with('.') || (metadata.file_attributes() & 0x2) != 0
 }
 
 #[cfg(not(windows))]
-fn is_hidden(name: &str, _metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn is_hidden(name: &str, _metadata: &std::fs::Metadata) -> bool {
     name.starts_with('.')
 }
 
-fn entry_from_metadata(
+pub(crate) fn entry_from_metadata(
     name: &str,
     virtual_path: &str,
     kind: EntryKind,

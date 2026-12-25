@@ -17,14 +17,15 @@ use filink_protocol::{
     PROTOCOL_VERSION,
 };
 use filink_server::Server;
-use filink_vfs::{LocalVfs, ReadOnlyVfs, Vfs, VfsError};
+use filink_vfs::{MountSpec, SharedVfs, SystemVfs, Vfs, VfsError};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncSeekExt;
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-const CONFIG_FILE: &str = "config.json";
+const CONFIG_FILE: &str = "filink.json";
+const LEGACY_CONFIG_FILE: &str = "config.json";
 const IDENTITY_FILE: &str = "identity.json";
 const PROGRESS_STEP_BYTES: u64 = 1 << 20;
 /// How long a single candidate address gets to answer `/info` before the next
@@ -47,6 +48,8 @@ pub enum CoreError {
     DeviceNotFound(String),
     #[error("path is not a file")]
     NotAFile,
+    #[error("invalid share configuration: {0}")]
+    InvalidShare(String),
 }
 
 impl CoreError {
@@ -108,26 +111,147 @@ pub enum CoreEvent {
     },
 }
 
+/// Appearance preference of the local UI. Stored in `config.json` but never
+/// announced to peers.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    /// Whether the UI should paint its dark palette for the given OS setting.
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            ThemePreference::System => system_dark,
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+        }
+    }
+}
+
+/// Smallest UI scale accepted in `config.json` / [`Core::set_ui_preferences`].
+pub const MIN_UI_SCALE: f32 = 0.75;
+/// Largest UI scale accepted in `config.json` / [`Core::set_ui_preferences`].
+pub const MAX_UI_SCALE: f32 = 2.0;
+/// UI scale used when the config has no (or an invalid) value.
+pub const DEFAULT_UI_SCALE: f32 = 1.0;
+
+/// Clamp a scale factor into the supported range; non-finite values fall back
+/// to 100 %.
+pub fn clamp_ui_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+    } else {
+        DEFAULT_UI_SCALE
+    }
+}
+
+/// Access mode of a shared directory for other devices on the network.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ShareAccess {
+    /// Peers may list and download files, but not change anything.
+    ReadOnly,
+    /// Peers may also upload, rename and delete files.
+    #[default]
+    ReadWrite,
+}
+
+impl ShareAccess {
+    pub fn is_writable(self) -> bool {
+        matches!(self, ShareAccess::ReadWrite)
+    }
+}
+
+/// A local directory explicitly exposed to peers, with its access mode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SharedFolder {
+    pub path: PathBuf,
+    pub access: ShareAccess,
+}
+
+impl SharedFolder {
+    pub fn new(path: impl Into<PathBuf>, access: ShareAccess) -> Self {
+        Self {
+            path: path.into(),
+            access,
+        }
+    }
+}
+
+impl Default for SharedFolder {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            access: ShareAccess::ReadWrite,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
     /// Human readable name shown to peers.
     pub alias: String,
-    /// Directory exposed to peers and used as the root of the local panel.
-    pub shared_root: PathBuf,
+    /// Directories exposed to peers (and shown in the local panel), each with
+    /// its own read / read-write access mode.
+    pub shares: Vec<SharedFolder>,
     /// Preferred TCP/UDP port.
     pub port: u16,
-    /// Whether peers may upload/rename/delete.
-    pub allow_writes: bool,
+    /// Light/dark/system appearance of the local UI.
+    pub theme: ThemePreference,
+    /// Interface scale factor (1.0 = 100 %).
+    pub ui_scale: f32,
+    /// Last directory opened in the host's local panel (virtual path, e.g.
+    /// `/C/Users/Paul/Documents` on Windows or `/home/paul` on Unix).
+    pub last_local_path: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             alias: String::new(),
-            shared_root: PathBuf::new(),
+            shares: Vec::new(),
             port: DEFAULT_PORT,
-            allow_writes: true,
+            theme: ThemePreference::System,
+            ui_scale: DEFAULT_UI_SCALE,
+            last_local_path: "/".to_string(),
+        }
+    }
+}
+
+/// On-disk config format, including the pre-multi-share `sharedRoot` /
+/// `allowWrites` fields so existing installations migrate transparently.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RawConfig {
+    alias: String,
+    shares: Vec<SharedFolder>,
+    shared_root: PathBuf,
+    allow_writes: Option<bool>,
+    port: u16,
+    theme: ThemePreference,
+    ui_scale: f32,
+    last_local_path: String,
+}
+
+impl Default for RawConfig {
+    fn default() -> Self {
+        let defaults = Config::default();
+        Self {
+            alias: defaults.alias,
+            shares: defaults.shares,
+            shared_root: PathBuf::new(),
+            allow_writes: Some(true),
+            port: defaults.port,
+            theme: defaults.theme,
+            ui_scale: defaults.ui_scale,
+            last_local_path: defaults.last_local_path,
         }
     }
 }
@@ -147,8 +271,7 @@ pub struct Identity {
 pub struct ServerStatus {
     pub running: bool,
     pub port: u16,
-    pub root: String,
-    pub writable: bool,
+    pub shares: Vec<SharedFolder>,
     pub alias: String,
     pub fingerprint: String,
     pub version: String,
@@ -159,7 +282,10 @@ pub struct Core {
     dir: PathBuf,
     identity: Identity,
     config: RwLock<Config>,
-    vfs: RwLock<Arc<dyn Vfs>>,
+    /// Backend for the local panel (every share is editable locally).
+    local_vfs: RwLock<Arc<dyn Vfs>>,
+    /// Backend served to peers (write access follows each share's mode).
+    peer_vfs: RwLock<Arc<dyn Vfs>>,
     server: Mutex<Option<Server>>,
     discovery: Mutex<Option<Discovery>>,
     discovery_task: Mutex<Option<JoinHandle<()>>>,
@@ -177,19 +303,25 @@ impl Core {
         if config.alias.trim().is_empty() {
             config.alias = default_alias();
         }
-        if config.shared_root.as_os_str().is_empty() {
-            config.shared_root = default_share_root();
+        config.shares.retain(|share| !share.path.as_os_str().is_empty());
+        if config.shares.is_empty() {
+            config.shares.push(SharedFolder::new(
+                default_share_root(),
+                ShareAccess::ReadWrite,
+            ));
         }
+        config.ui_scale = clamp_ui_scale(config.ui_scale);
         save_json(&dir.join(CONFIG_FILE), &config)?;
 
-        let vfs = build_vfs(&config)?;
+        let (local_vfs, peer_vfs) = build_vfs(&dir, &config)?;
         let (events, _) = broadcast::channel(512);
 
         Ok(Self {
             dir,
             identity,
             config: RwLock::new(config),
-            vfs: RwLock::new(vfs),
+            local_vfs: RwLock::new(local_vfs),
+            peer_vfs: RwLock::new(peer_vfs),
             server: Mutex::new(None),
             discovery: Mutex::new(None),
             discovery_task: Mutex::new(None),
@@ -318,8 +450,7 @@ impl Core {
         ServerStatus {
             running: server.is_some(),
             port: server.as_ref().map(|s| s.addr.port()).unwrap_or(config.port),
-            root: config.shared_root.display().to_string(),
-            writable: config.allow_writes,
+            shares: config.shares.clone(),
             alias: config.alias.clone(),
             fingerprint: self.identity.fingerprint.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -349,26 +480,73 @@ impl Core {
         Ok(())
     }
 
-    /// Rebuild the exposed root (and optionally toggle writes).
-    pub async fn set_share(
+    /// Save local UI appearance preferences (theme and interface scale). This
+    /// is persisted in the config file and does not restart the peer server.
+    pub fn set_ui_preferences(
         &self,
-        root: PathBuf,
-        allow_writes: bool,
+        theme: ThemePreference,
+        ui_scale: f32,
     ) -> Result<(), CoreError> {
+        let mut config = self.config.write().unwrap();
+        config.theme = theme;
+        config.ui_scale = clamp_ui_scale(ui_scale);
+        save_json(&self.dir.join(CONFIG_FILE), &*config)?;
+        Ok(())
+    }
+
+    /// Remember the last directory opened in the local panel. Persisted in the
+    /// config file without restarting the network server.
+    pub fn set_last_local_path(&self, path: &str) -> Result<(), CoreError> {
+        let normalized = normalize_virtual_path(path)?;
+        let mut config = self.config.write().unwrap();
+        if config.last_local_path == normalized {
+            return Ok(());
+        }
+        config.last_local_path = normalized;
+        save_json(&self.dir.join(CONFIG_FILE), &*config)?;
+        Ok(())
+    }
+
+    /// Replace the list of shared directories with per-directory access modes.
+    pub async fn set_shares(&self, shares: Vec<SharedFolder>) -> Result<(), CoreError> {
+        let shares: Vec<SharedFolder> = shares
+            .into_iter()
+            .filter(|share| !share.path.as_os_str().is_empty())
+            .collect();
+        if shares.is_empty() {
+            return Err(CoreError::InvalidShare(
+                "at least one directory must be shared".into(),
+            ));
+        }
         {
             let mut config = self.config.write().unwrap();
-            config.shared_root = root;
-            config.allow_writes = allow_writes;
+            config.shares = shares;
             save_json(&self.dir.join(CONFIG_FILE), &*config)?;
         }
         let config = self.config();
-        let vfs = build_vfs(&config)?;
-        *self.vfs.write().unwrap() = vfs;
+        let (local_vfs, peer_vfs) = build_vfs(&self.dir, &config)?;
+        *self.local_vfs.write().unwrap() = local_vfs;
+        *self.peer_vfs.write().unwrap() = peer_vfs;
         if self.is_running().await {
             self.stop().await;
             self.start().await?;
         }
         Ok(())
+    }
+
+    /// Convenience wrapper for a single shared directory (kept for callers
+    /// that only need one folder).
+    pub async fn set_share(
+        &self,
+        root: PathBuf,
+        allow_writes: bool,
+    ) -> Result<(), CoreError> {
+        let access = if allow_writes {
+            ShareAccess::ReadWrite
+        } else {
+            ShareAccess::ReadOnly
+        };
+        self.set_shares(vec![SharedFolder::new(root, access)]).await
     }
 
     pub async fn browse_local(
@@ -377,7 +555,7 @@ impl Core {
         offset: u64,
         limit: u32,
     ) -> Result<BrowseResponse, CoreError> {
-        let vfs = self.vfs.read().unwrap().clone();
+        let vfs = self.local_vfs.read().unwrap().clone();
         Ok(vfs.browse(path, offset, limit).await?)
     }
 
@@ -403,24 +581,24 @@ impl Core {
 
     // ----- filesystem mutations -------------------------------------------
     //
-    // The local panel always writes into its own shared folder; the
-    // `allow_writes` switch only governs what peers may do (see `server_vfs`).
+    // The local panel always writes into its own shared folders; each share's
+    // access mode only governs what peers may do (see `peer_vfs`).
 
     /// Create a local directory (its parent must exist).
     pub async fn make_dir_local(&self, path: &str) -> Result<(), CoreError> {
-        let vfs = self.vfs.read().unwrap().clone();
+        let vfs = self.local_vfs.read().unwrap().clone();
         Ok(vfs.create_dir(path).await?)
     }
 
     /// Rename or move an entry inside the local shared folder.
     pub async fn rename_local(&self, from: &str, to: &str) -> Result<(), CoreError> {
-        let vfs = self.vfs.read().unwrap().clone();
+        let vfs = self.local_vfs.read().unwrap().clone();
         Ok(vfs.rename(from, to).await?)
     }
 
     /// Delete a local file, or an empty directory.
     pub async fn delete_local(&self, path: &str) -> Result<(), CoreError> {
-        let vfs = self.vfs.read().unwrap().clone();
+        let vfs = self.local_vfs.read().unwrap().clone();
         Ok(vfs.remove(path).await?)
     }
 
@@ -538,7 +716,7 @@ impl Core {
         let client = self.client_for(fingerprint).await?;
         let entry = client.metadata(remote_path).await?;
 
-        let vfs = self.vfs.read().unwrap().clone();
+        let vfs = self.local_vfs.read().unwrap().clone();
         let dest_dir = normalize_virtual_path(dest_dir)?;
 
         if entry.kind == EntryKind::Directory {
@@ -631,7 +809,7 @@ impl Core {
             return Err(ClientError::Cancelled.into());
         }
         let client = self.client_for(fingerprint).await?;
-        let vfs = self.vfs.read().unwrap().clone();
+        let vfs = self.local_vfs.read().unwrap().clone();
         let entry = vfs.metadata(local_path).await?;
         let remote_dir = normalize_virtual_path(remote_dir)?;
         let name = remote_file_name(&entry.name);
@@ -728,22 +906,24 @@ impl Core {
         })
     }
 
-    /// VFS handed to the peer server: read-only when writes are disabled,
-    /// while the local panel keeps a writable backend.
+    /// VFS handed to the peer server: every share enforces its read-only /
+    /// read-write mode, while the local panel keeps its own writable backend.
     fn server_vfs(&self) -> Arc<dyn Vfs> {
-        let vfs = self.vfs.read().unwrap().clone();
-        if self.config.read().unwrap().allow_writes {
-            vfs
-        } else {
-            Arc::new(ReadOnlyVfs::new(vfs))
-        }
+        self.peer_vfs.read().unwrap().clone()
     }
 }
 
-fn build_vfs(config: &Config) -> Result<Arc<dyn Vfs>, CoreError> {
-    // The desktop panel always writes into the shared folder; the
-    // `allow_writes` switch only governs peers, via `ReadOnlyVfs` above.
-    Ok(Arc::new(LocalVfs::new(&config.shared_root)?))
+fn build_vfs(dir: &Path, config: &Config) -> Result<(Arc<dyn Vfs>, Arc<dyn Vfs>), CoreError> {
+    // The host's own panel browses the complete local filesystem; peers only
+    // get the explicitly shared directories, each with its access mode.
+    let local_vfs = Arc::new(SystemVfs::new(dir.join(".filink-parts")));
+    let peer_specs: Vec<MountSpec> = config
+        .shares
+        .iter()
+        .map(|share| MountSpec::new(&share.path, share.access.is_writable()))
+        .collect();
+    let peer_vfs = Arc::new(SharedVfs::new(&peer_specs)?);
+    Ok((local_vfs, peer_vfs))
 }
 
 fn load_or_create_identity(dir: &Path) -> Result<Identity, CoreError> {
@@ -770,8 +950,36 @@ fn load_or_create_identity(dir: &Path) -> Result<Identity, CoreError> {
 
 fn load_config(dir: &Path) -> Option<Config> {
     let path = dir.join(CONFIG_FILE);
-    let text = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    let text = std::fs::read_to_string(&path).ok().or_else(|| {
+        // Upgrade path from older builds that stored `config.json`.
+        std::fs::read_to_string(dir.join(LEGACY_CONFIG_FILE)).ok()
+    })?;
+    let raw: RawConfig = serde_json::from_str(&text).ok()?;
+    let mut config = Config {
+        alias: raw.alias,
+        shares: raw.shares,
+        port: if raw.port == 0 { DEFAULT_PORT } else { raw.port },
+        theme: raw.theme,
+        ui_scale: raw.ui_scale,
+        last_local_path: if raw.last_local_path.trim().is_empty() {
+            "/".to_string()
+        } else {
+            normalize_virtual_path(&raw.last_local_path).unwrap_or_else(|_| "/".to_string())
+        },
+    };
+    // Migrate the old single-folder format (`sharedRoot` + `allowWrites`).
+    config.shares.retain(|share| !share.path.as_os_str().is_empty());
+    if config.shares.is_empty() && !raw.shared_root.as_os_str().is_empty() {
+        let access = if raw.allow_writes.unwrap_or(true) {
+            ShareAccess::ReadWrite
+        } else {
+            ShareAccess::ReadOnly
+        };
+        config
+            .shares
+            .push(SharedFolder::new(raw.shared_root, access));
+    }
+    Some(config)
 }
 
 fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
@@ -1134,6 +1342,7 @@ async fn unique_virtual_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use filink_vfs::{LocalVfs, SystemVfs};
 
     #[tokio::test]
     async fn unique_virtual_path_uses_counter() {
@@ -1167,8 +1376,41 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("filink-core-init-{}", Uuid::new_v4()));
         let core = Core::new(&dir).unwrap();
         assert!(!core.identity.fingerprint.is_empty());
-        assert!(core.config().shared_root.exists());
+        let shares = core.config().shares;
+        assert_eq!(shares.len(), 1);
+        assert!(shares[0].path.exists());
+        assert_eq!(shares[0].access, ShareAccess::ReadWrite);
+        assert_eq!(core.config().theme, ThemePreference::System);
+        assert_eq!(core.config().ui_scale, DEFAULT_UI_SCALE);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_preferences_are_clamped_and_persisted() {
+        let dir = std::env::temp_dir().join(format!("filink-core-ui-{}", Uuid::new_v4()));
+        {
+            let core = Core::new(&dir).unwrap();
+            core.set_ui_preferences(ThemePreference::Dark, 1.25).unwrap();
+            assert_eq!(core.config().theme, ThemePreference::Dark);
+            assert_eq!(core.config().ui_scale, 1.25);
+
+            core.set_ui_preferences(ThemePreference::Light, 99.0).unwrap();
+            assert_eq!(core.config().ui_scale, MAX_UI_SCALE);
+            core.set_ui_preferences(ThemePreference::Light, f32::NAN).unwrap();
+            assert_eq!(core.config().ui_scale, DEFAULT_UI_SCALE);
+        }
+        let reopened = Core::new(&dir).unwrap();
+        assert_eq!(reopened.config().theme, ThemePreference::Light);
+        assert_eq!(reopened.config().ui_scale, DEFAULT_UI_SCALE);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_preference_resolves_against_the_system() {
+        assert!(ThemePreference::System.is_dark(true));
+        assert!(!ThemePreference::System.is_dark(false));
+        assert!(ThemePreference::Dark.is_dark(false));
+        assert!(!ThemePreference::Light.is_dark(true));
     }
 
     async fn wait_for_peer(core: &Core, alias: &str) -> String {
@@ -1215,14 +1457,24 @@ mod tests {
         let b_fp = wait_for_peer(&a, "RESUME-B").await;
 
         // ---- download resume --------------------------------------------
+        let a_share_v = SystemVfs::virtual_path(&a_share).unwrap();
         let remote = a.stat_peer(&b_fp, "/video.bin").await.unwrap();
-        let part = download_part_path(&b_fp, "/video.bin", "/", remote.size, remote.modified);
-        let part_file = a_share.join(".filink-parts").join(file_name_of(&part));
+        let part = download_part_path(
+            &b_fp,
+            "/video.bin",
+            &a_share_v,
+            remote.size,
+            remote.modified,
+        );
+        let part_file = base
+            .join("a")
+            .join(".filink-parts")
+            .join(file_name_of(&part));
         std::fs::create_dir_all(part_file.parent().unwrap()).unwrap();
         std::fs::write(&part_file, &download_payload[..123_456]).unwrap();
 
-        let dest = a.download(&b_fp, "/video.bin", "/").await.unwrap();
-        assert_eq!(dest, "/video.bin");
+        let dest = a.download(&b_fp, "/video.bin", &a_share_v).await.unwrap();
+        assert_eq!(dest, format!("{a_share_v}/video.bin"));
         assert_eq!(
             std::fs::read(a_share.join("video.bin")).unwrap(),
             download_payload,
@@ -1231,22 +1483,23 @@ mod tests {
         assert!(!part_file.exists(), "the part is moved, not copied");
 
         // The staging folder is hidden from listings.
-        let listing = a.browse_local("/", 0, 100).await.unwrap();
+        let listing = a.browse_local(&a_share_v, 0, 100).await.unwrap();
         assert!(listing.entries.iter().all(|entry| entry.name != ".filink-parts"));
         assert!(listing.entries.iter().any(|entry| entry.name == "video.bin"));
 
         // ---- upload resume ------------------------------------------------
         let local = a
-            .browse_local("/", 0, 100)
+            .browse_local(&a_share_v, 0, 100)
             .await
             .unwrap()
             .entries
             .into_iter()
             .find(|entry| entry.name == "photo.raw")
             .unwrap();
+        let local_photo = format!("{a_share_v}/photo.raw");
         let peer_part = upload_part_path(
             &a.device_info().fingerprint,
-            "/photo.raw",
+            &local_photo,
             local.size,
             local.modified,
             "/",
@@ -1256,7 +1509,7 @@ mod tests {
         std::fs::create_dir_all(peer_part_file.parent().unwrap()).unwrap();
         std::fs::write(&peer_part_file, &upload_payload[..77_777]).unwrap();
 
-        let remote_dest = a.upload(&b_fp, "/photo.raw", "/").await.unwrap();
+        let remote_dest = a.upload(&b_fp, &local_photo, "/").await.unwrap();
         assert_eq!(remote_dest, "/photo.raw");
         assert_eq!(
             std::fs::read(b_share.join("photo.raw")).unwrap(),
@@ -1267,6 +1520,146 @@ mod tests {
         // Neither side lists the staging folder.
         let peer_listing = a.browse_peer(&b_fp, "/", 0, 100).await.unwrap();
         assert!(peer_listing.entries.iter().all(|entry| entry.name != ".filink-parts"));
+
+        a.stop().await;
+        b.stop().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrates_legacy_single_share_config() {
+        let dir = std::env::temp_dir().join(format!("filink-core-legacy-{}", Uuid::new_v4()));
+        let share = dir.join("legacy-share");
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = serde_json::json!({
+            "alias": "Legacy-PC",
+            "sharedRoot": share,
+            "allowWrites": false,
+        });
+        // Old builds kept the settings in `config.json`.
+        std::fs::write(dir.join(LEGACY_CONFIG_FILE), raw.to_string()).unwrap();
+
+        let core = Core::new(&dir).unwrap();
+        let config = core.config();
+        assert_eq!(config.alias, "Legacy-PC");
+        assert_eq!(config.shares.len(), 1);
+        assert_eq!(config.shares[0].path, share);
+        assert_eq!(config.shares[0].access, ShareAccess::ReadOnly);
+        // The migrated config is saved under the new name in the config dir.
+        let migrated = dir.join(CONFIG_FILE);
+        assert!(migrated.exists(), "filink.json should be created");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&migrated).unwrap()).unwrap();
+        assert_eq!(saved["shares"][0]["access"], "readOnly");
+        assert_eq!(saved["lastLocalPath"], "/");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembers_last_local_path_in_filink_json() {
+        let dir = std::env::temp_dir().join(format!("filink-core-lastdir-{}", Uuid::new_v4()));
+        {
+            let core = Core::new(&dir).unwrap();
+            core.set_last_local_path("/C/Users/Paul/Documents").unwrap();
+            assert_eq!(core.config().last_local_path, "/C/Users/Paul/Documents");
+            let saved: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved["lastLocalPath"], "/C/Users/Paul/Documents");
+            assert!(saved["shares"].is_array());
+        }
+        let reopened = Core::new(&dir).unwrap();
+        assert_eq!(reopened.config().last_local_path, "/C/Users/Paul/Documents");
+        assert!(reopened.set_last_local_path("/../bad").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer sees only the configured top-level directories (and never an
+    /// unshared sibling), with write access enforced per directory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_sees_only_allowed_directories_with_per_share_access() {
+        let base = std::env::temp_dir().join(format!("filink-multi-{}", Uuid::new_v4()));
+        let docs = base.join("Docs");
+        let uploads = base.join("Uploads");
+        let secret = base.join("Secret");
+        let b_share = base.join("b-share");
+        for dir in [&docs, &uploads, &secret, &b_share] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(docs.join("read.txt"), b"read only").unwrap();
+        std::fs::write(secret.join("hidden.txt"), b"top secret").unwrap();
+        std::fs::write(b_share.join("from-b.txt"), b"from b").unwrap();
+
+        let a = Core::new(base.join("a")).unwrap();
+        let b = Core::new(base.join("b")).unwrap();
+        a.set_shares(vec![
+            SharedFolder::new(&docs, ShareAccess::ReadOnly),
+            SharedFolder::new(&uploads, ShareAccess::ReadWrite),
+        ])
+        .await
+        .unwrap();
+        b.set_share(b_share.clone(), true).await.unwrap();
+        a.set_alias("MULTI-A".into()).await.unwrap();
+        b.set_alias("MULTI-B".into()).await.unwrap();
+
+        // The host's own panel browses the whole PC tree, including directories
+        // that are not shared with peers.
+        let secret_v = SystemVfs::virtual_path(&secret).unwrap();
+        let local_secret = a.browse_local(&secret_v, 0, 100).await.unwrap();
+        assert!(local_secret.entries.iter().any(|e| e.name == "hidden.txt"));
+        let uploads_v = SystemVfs::virtual_path(&uploads).unwrap();
+        assert!(a.browse_local(&uploads_v, 0, 100).await.unwrap().entries.is_empty());
+
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let a_fp = wait_for_peer(&b, "MULTI-A").await;
+
+        let root = b.browse_peer(&a_fp, "/", 0, 100).await.unwrap();
+        let names: Vec<&str> = root.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Docs", "Uploads"]);
+        let docs_entry = root.entries.iter().find(|e| e.name == "Docs").unwrap();
+        assert!(docs_entry.readonly, "read-only share must be flagged");
+        let uploads_entry = root.entries.iter().find(|e| e.name == "Uploads").unwrap();
+        assert!(!uploads_entry.readonly);
+
+        // The unshared sibling directory is not reachable at all.
+        assert!(b.browse_peer(&a_fp, "/Secret", 0, 100).await.is_err());
+        assert!(b.stat_peer(&a_fp, "/Secret/hidden.txt").await.is_err());
+
+        // Reading from the read-only directory works.
+        let b_share_v = SystemVfs::virtual_path(&b_share).unwrap();
+        let listing = b.browse_peer(&a_fp, "/Docs", 0, 100).await.unwrap();
+        assert!(listing.entries.iter().any(|e| e.name == "read.txt" && e.readonly));
+        let dest = b.download(&a_fp, "/Docs/read.txt", &b_share_v).await.unwrap();
+        assert_eq!(dest, format!("{b_share_v}/read.txt"));
+        assert_eq!(std::fs::read(b_share.join("read.txt")).unwrap(), b"read only");
+
+        // Writing into the read-only directory is refused.
+        let source = format!("{b_share_v}/from-b.txt");
+        let err = b
+            .upload(&a_fp, &source, "/Docs")
+            .await
+            .expect_err("upload into a read-only share must fail");
+        assert!(err.to_string().contains("403"), "expected 403, got: {err}");
+        assert!(!docs.join("from-b.txt").exists());
+        assert!(b.delete_peer(&a_fp, "/Docs/read.txt").await.is_err());
+        assert!(docs.join("read.txt").exists());
+
+        // The read-write directory accepts uploads and mutations (including
+        // the same file moving from the staging area into its share).
+        let uploaded = b.upload(&a_fp, &source, "/Uploads").await.unwrap();
+        assert_eq!(uploaded, "/Uploads/from-b.txt");
+        assert_eq!(std::fs::read(uploads.join("from-b.txt")).unwrap(), b"from b");
+        b.rename_peer(&a_fp, "/Uploads/from-b.txt", "/Uploads/renamed.txt")
+            .await
+            .unwrap();
+        assert!(uploads.join("renamed.txt").is_file());
+        b.delete_peer(&a_fp, "/Uploads/renamed.txt").await.unwrap();
+        assert!(!uploads.join("renamed.txt").exists());
+
+        // Empty share lists are rejected rather than silently exposing nothing.
+        assert!(a.set_shares(Vec::new()).await.is_err());
 
         a.stop().await;
         b.stop().await;

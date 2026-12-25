@@ -2,10 +2,21 @@
 //! a multi-megabyte file in both directions. Downloads land in the local VFS
 //! (the folder the local panel is showing), never in an external directory.
 
+use std::path::Path;
 use std::time::Duration;
 
 use filink_core::{Core, CoreEvent};
+use filink_vfs::SystemVfs;
 use uuid::Uuid;
+
+/// Virtual path of a physical directory in the host's local panel.
+fn local_v(path: &Path) -> String {
+    SystemVfs::virtual_path(path).unwrap()
+}
+
+fn local_join(path: &Path, tail: &str) -> String {
+    format!("{}/{}", local_v(path), tail.trim_start_matches('/'))
+}
 
 async fn wait_for_alias(core: &Core, alias: &str) -> String {
     for _ in 0..150 {
@@ -46,39 +57,41 @@ async fn transfers_between_two_cores() {
 
     let b_fp = wait_for_alias(&a, "E2E-B").await;
     let mut events = a.subscribe();
+    let a_share_v = local_v(&a_share);
 
-    // Download B -> A, into the root of A's local VFS.
+    // Download B -> A, into A's local panel folder (the whole PC tree).
     let dest = tokio::time::timeout(
         Duration::from_secs(30),
-        a.download(&b_fp, "/big.bin", "/"),
+        a.download(&b_fp, "/big.bin", &a_share_v),
     )
     .await
     .expect("download hung")
     .expect("download failed");
-    assert_eq!(dest, "/big.bin");
+    assert_eq!(dest, local_join(&a_share, "big.bin"));
     assert_eq!(std::fs::read(a_share.join("big.bin")).unwrap(), payload);
 
     // Copying the same file again must not overwrite the first copy.
     let second = tokio::time::timeout(
         Duration::from_secs(30),
-        a.download(&b_fp, "/big.bin", "/"),
+        a.download(&b_fp, "/big.bin", &a_share_v),
     )
     .await
     .expect("second download hung")
     .expect("second download failed");
-    assert_eq!(second, "/big (1).bin");
+    assert_eq!(second, local_join(&a_share, "big (1).bin"));
     assert!(a_share.join("big (1).bin").exists());
 
     // And into a nested folder of the local VFS.
     std::fs::create_dir(a_share.join("incoming")).unwrap();
+    let incoming_v = local_join(&a_share, "incoming");
     let nested = tokio::time::timeout(
         Duration::from_secs(30),
-        a.download(&b_fp, "/big.bin", "/incoming"),
+        a.download(&b_fp, "/big.bin", &incoming_v),
     )
     .await
     .expect("nested download hung")
     .expect("nested download failed");
-    assert_eq!(nested, "/incoming/big.bin");
+    assert_eq!(nested, local_join(&a_share, "incoming/big.bin"));
     assert_eq!(
         std::fs::read(a_share.join("incoming").join("big.bin")).unwrap(),
         payload
@@ -93,10 +106,14 @@ async fn transfers_between_two_cores() {
     assert!(done_download, "no download completion event");
 
     // Upload A -> B.
-    tokio::time::timeout(Duration::from_secs(30), a.upload(&b_fp, "/up.bin", "/"))
-        .await
-        .expect("upload hung")
-        .expect("upload failed");
+    let up_local = local_join(&a_share, "up.bin");
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        a.upload(&b_fp, &up_local, "/"),
+    )
+    .await
+    .expect("upload hung")
+    .expect("upload failed");
     assert_eq!(std::fs::read(b_share.join("up.bin")).unwrap(), payload);
 
     a.stop().await;
@@ -137,13 +154,17 @@ async fn folders_copy_recursively_both_ways() {
     a.start().await.unwrap();
     b.start().await.unwrap();
     let b_fp = wait_for_alias(&a, "E2E-DIR-B").await;
+    let a_share_v = local_v(&a_share);
 
     // Download the whole folder B -> A.
-    let dest = tokio::time::timeout(Duration::from_secs(30), a.download(&b_fp, "/docs", "/"))
-        .await
-        .expect("folder download hung")
-        .expect("folder download failed");
-    assert_eq!(dest, "/docs");
+    let dest = tokio::time::timeout(
+        Duration::from_secs(30),
+        a.download(&b_fp, "/docs", &a_share_v),
+    )
+    .await
+    .expect("folder download hung")
+    .expect("folder download failed");
+    assert_eq!(dest, local_join(&a_share, "docs"));
     assert_eq!(std::fs::read(a_share.join("docs").join("readme.txt")).unwrap(), b"read me");
     assert_eq!(
         std::fs::read(a_share.join("docs").join("nested").join("a.bin")).unwrap().len(),
@@ -155,17 +176,21 @@ async fn folders_copy_recursively_both_ways() {
     );
 
     // Copying the same folder again must not overwrite the first copy.
-    let second = tokio::time::timeout(Duration::from_secs(30), a.download(&b_fp, "/docs", "/"))
-        .await
-        .expect("second folder download hung")
-        .expect("second folder download failed");
-    assert_eq!(second, "/docs (1)");
+    let second = tokio::time::timeout(
+        Duration::from_secs(30),
+        a.download(&b_fp, "/docs", &a_share_v),
+    )
+    .await
+    .expect("second folder download hung")
+    .expect("second folder download failed");
+    assert_eq!(second, local_join(&a_share, "docs (1)"));
     assert!(a_share.join("docs (1)").join("readme.txt").exists());
 
     // Upload the whole folder A -> B.
+    let photos_v = local_join(&a_share, "photos");
     let uploaded = tokio::time::timeout(
         Duration::from_secs(30),
-        a.upload(&b_fp, "/photos", "/"),
+        a.upload(&b_fp, &photos_v, "/"),
     )
     .await
     .expect("folder upload hung")
@@ -179,7 +204,7 @@ async fn folders_copy_recursively_both_ways() {
     // Uploading again gets a fresh folder instead of merging into the first.
     let uploaded_again = tokio::time::timeout(
         Duration::from_secs(30),
-        a.upload(&b_fp, "/photos", "/"),
+        a.upload(&b_fp, &photos_v, "/"),
     )
     .await
     .expect("second folder upload hung")
@@ -210,19 +235,23 @@ async fn local_and_peer_mutations() {
     b.start().await.unwrap();
     let b_fp = wait_for_alias(&a, "E2E-MUT-B").await;
 
-    // Local: mkdir, rename, delete.
-    a.make_dir_local("/newdir").await.unwrap();
+    // Local: mkdir, rename, delete (inside the host's full PC tree).
+    let newdir_v = local_join(&a_share, "newdir");
+    let renamed_v = local_join(&a_share, "renamed");
+    a.make_dir_local(&newdir_v).await.unwrap();
     assert!(a_share.join("newdir").is_dir());
-    a.rename_local("/newdir", "/renamed").await.unwrap();
+    a.rename_local(&newdir_v, &renamed_v).await.unwrap();
     assert!(a_share.join("renamed").is_dir());
     std::fs::write(a_share.join("renamed").join("f.txt"), b"x").unwrap();
     // A non-empty directory is not removed by a plain delete.
-    assert!(a.delete_local("/renamed").await.is_err());
-    a.delete_local("/renamed/f.txt").await.unwrap();
-    a.delete_local("/renamed").await.unwrap();
+    assert!(a.delete_local(&renamed_v).await.is_err());
+    a.delete_local(&local_join(&a_share, "renamed/f.txt")).await.unwrap();
+    a.delete_local(&renamed_v).await.unwrap();
     assert!(!a_share.join("renamed").exists());
     // Traversal is refused on the local side too.
     assert!(a.make_dir_local("/../escape").await.is_err());
+    // The synthetic root itself is not a writable directory.
+    assert!(a.make_dir_local("/").await.is_err());
 
     // Peer: mkdir, rename, delete on B, driven by A.
     a.make_dir_peer(&b_fp, "/from-a").await.unwrap();
@@ -264,11 +293,12 @@ async fn cancelled_transfer_reports_and_cleans_up() {
     let b_fp = wait_for_alias(&a, "E2E-CANCEL-B").await;
 
     // Download with the flag already raised.
+    let a_share_v = local_v(&a_share);
     let mut events = a.subscribe();
     let cancel = filink_core::Cancel::new();
     cancel.cancel();
     let err = a
-        .download_with("dl-cancelled".into(), &b_fp, "/big.bin", "/", Some(cancel))
+        .download_with("dl-cancelled".into(), &b_fp, "/big.bin", &a_share_v, Some(cancel))
         .await
         .expect_err("a cancelled download must fail");
     assert!(err.is_cancelled(), "unexpected error: {err}");
@@ -287,8 +317,9 @@ async fn cancelled_transfer_reports_and_cleans_up() {
     // Upload with the flag already raised.
     let cancel = filink_core::Cancel::new();
     cancel.cancel();
+    let up_local = local_join(&a_share, "up.bin");
     let err = a
-        .upload_with("up-cancelled".into(), &b_fp, "/up.bin", "/", Some(cancel))
+        .upload_with("up-cancelled".into(), &b_fp, &up_local, "/", Some(cancel))
         .await
         .expect_err("a cancelled upload must fail");
     assert!(err.is_cancelled(), "unexpected error: {err}");
@@ -326,20 +357,22 @@ async fn read_only_peer_still_copies_into_its_panel() {
     let a_fp = wait_for_alias(&b, "E2E-RO-A").await;
     let b_fp = wait_for_alias(&a, "E2E-RO-B").await;
 
-    // The read-only core can still copy into its own panel folder.
+    // The read-only-for-peers core can still copy into its own panel folder.
+    let a_share_v = local_v(&a_share);
     let dest = tokio::time::timeout(
         Duration::from_secs(30),
-        a.download(&b_fp, "/payload.bin", "/"),
+        a.download(&b_fp, "/payload.bin", &a_share_v),
     )
     .await
     .expect("download hung")
     .expect("local download into own share must work");
-    assert_eq!(dest, "/payload.bin");
+    assert_eq!(dest, local_join(&a_share, "payload.bin"));
     assert_eq!(std::fs::read(a_share.join("payload.bin")).unwrap(), payload);
 
     // But a peer must be refused.
+    let from_b = local_join(&b_share, "from-b.bin");
     let err = b
-        .upload(&a_fp, "/from-b.bin", "/")
+        .upload(&a_fp, &from_b, "/")
         .await
         .expect_err("peer upload into a read-only share must fail");
     assert!(

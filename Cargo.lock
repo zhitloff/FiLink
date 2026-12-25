@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "filink-app"
-version = "0.5.1"
+version = "0.18.0"
 dependencies = [
  "directories",
  "filink-core",
@@ -211,6 +211,7 @@ dependencies = [
  "filink-server",
  "filink-vfs",
  "rune",
+ "rune-kit",
  "serde",
  "serde_json",
  "tokio",
@@ -220,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "filink-client"
-version = "0.5.1"
+version = "0.18.0"
 dependencies = [
  "bytes",
  "filink-protocol",
@@ -236,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "filink-core"
-version = "0.5.1"
+version = "0.18.0"
 dependencies = [
  "filink-client",
  "filink-discovery",
@@ -254,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "filink-discovery"
-version = "0.5.1"
+version = "0.18.0"
 dependencies = [
  "filink-protocol",
  "if-addrs",
@@ -268,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "filink-protocol"
-version = "0.5.1"
+version = "0.18.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -277,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "filink-server"
-version = "0.5.1"
+version = "0.18.0"
 dependencies = [
  "axum",
  "filink-client",
@@ -295,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "filink-vfs"
-version = "0.5.1"
+version = "0.18.0"
 dependencies = [
  "async-trait",
  "filink-protocol",
@@ -1199,6 +1200,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "rune-host"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
@@ -1275,6 +1284,26 @@ source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515a
 name = "rune-justify"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
+
+[[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
+dependencies = [
+ "rune-kit-core",
+]
+
+[[package]]
+name = "rune-kit-core"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa#3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa"
+dependencies = [
+ "procwatch",
+ "rune",
+ "rune-headless",
+ "rune-motion",
+ "rune-unicode",
+]
 
 [[package]]
 name = "rune-layout"

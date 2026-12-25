@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 rune = { workspace = true, features = ["native-file-dialog"] }
+rune-kit.workspace = true
 filink-core.workspace = true
 filink-protocol.workspace = true
 filink-discovery.workspace = true

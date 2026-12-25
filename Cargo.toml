@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.18.0"
 edition = "2024"
 license = "MIT"
 
@@ -47,6 +47,7 @@ gethostname = "0.5"
 directories = "5"
 if-addrs = "0.16"
 rune = { git = "https://github.com/anomalyco/rune", rev = "3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3e3d6b32e1c2fa48f766f497515ac61e8abeb7fa", default-features = false }
 
 # internal crates
 filink-protocol = { path = "crates/filink-protocol" }

@@ -11,22 +11,85 @@
 
 mod service;
 
-use filink_core::{CoreEvent, Direction, ServerStatus};
+use filink_core::{
+    CoreEvent, Direction, ServerStatus, ShareAccess, SharedFolder, ThemePreference,
+    clamp_ui_scale,
+};
 use filink_discovery::DiscoveredDevice;
 use filink_protocol::{EntryKind, FileEntry};
 use std::time::Duration;
 
 use rune::tok::{self, Theme, radius, type_};
 use rune::{
-    App, AppHandle, AppSpec, Color, Cursor, Cx, El, FileDialogOptions, Key, KeyEvent, LineCap,
-    ScrollSpec, Shape, TextEdit, Tx, WakeKey, canvas, col, el, row, spacer, text, text_input,
+    App, AppHandle, AppSpec, CloseResponse, Color, ColorScheme, Cursor, Cx, El, FileDialogOptions,
+    Key, KeyEvent, LineCap, LoginItemError, LoginItemOptions, LoginItemStatus, ScrollSpec, Shape,
+    TextEdit, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WakeKey, canvas, col, el, row,
+    spacer, text, text_input,
 };
+use rune_kit::{ScrollBar, ScrollBarStyle};
 
 use service::{Command, Response, Service, TransferOutcome, format_age, format_size, now_ms};
 
-const ACCENT: Color = Color { r: 0.31, g: 0.50, b: 1.0, a: 1.0 };
-const DANGER: Color = Color { r: 0.92, g: 0.35, b: 0.35, a: 1.0 };
-const OK: Color = Color { r: 0.35, g: 0.80, b: 0.50, a: 1.0 };
+/// Theme palette plus the semantic accent/status colours used by the views.
+/// Derefs to Rune's [`Theme`] so every `t.bg` / `t.card` / ... token keeps
+/// working while accent and status colours can differ per appearance.
+#[derive(Clone, Copy)]
+struct AppTheme {
+    base: Theme,
+    accent: Color,
+    /// Background of a selected file/folder row. The light theme needs a
+    /// stronger tint than the dark one to stay clearly visible on white.
+    selection: Color,
+    danger: Color,
+    ok: Color,
+}
+
+impl std::ops::Deref for AppTheme {
+    type Target = Theme;
+
+    fn deref(&self) -> &Theme {
+        &self.base
+    }
+}
+
+/// Dark theme borrowed from VS Code "Dark+": editor `#1e1e1e`, side bar
+/// `#252526`, borders `#3c3c3c`, text `#d4d4d4`, secondary `#9d9d9d` and the
+/// signature blue `#007acc`.
+fn app_theme(dark: bool) -> AppTheme {
+    if !dark {
+        return AppTheme {
+            base: tok::theme(false),
+            accent: Color { r: 0.31, g: 0.50, b: 1.0, a: 1.0 },
+            selection: Color { r: 0.31, g: 0.50, b: 1.0, a: 0.30 },
+            danger: Color { r: 0.92, g: 0.35, b: 0.35, a: 1.0 },
+            ok: Color { r: 0.35, g: 0.80, b: 0.50, a: 1.0 },
+        };
+    }
+    AppTheme {
+        base: Theme {
+            bg: Color::srgb(0x1e1e1e),
+            card: Color::srgb(0x252526),
+            card_border: Color::srgb(0x3c3c3c),
+            text: Color::srgb(0xd4d4d4),
+            text_secondary: Color::srgb(0x9d9d9d),
+            separator: Color::srgb(0x333333),
+            control_track: Color::srgb(0x3c3c3c),
+            control_off: Color::srgb(0x3c3c3c),
+            indicator: Color::srgb(0x007acc),
+            knob: Color::srgb(0xffffff),
+            hover: Color::srgba_u8(0xff, 0xff, 0xff, 0x14),
+            press: Color::srgba_u8(0xff, 0xff, 0xff, 0x24),
+            shadow: Color::srgba_u8(0x00, 0x00, 0x00, 0xb4),
+            shadow_soft: Color::srgba_u8(0x00, 0x00, 0x00, 0x70),
+            edge: Color::srgba_u8(0x00, 0x00, 0x00, 0x80),
+            knob_shadow: Color::srgba_u8(0x00, 0x00, 0x00, 0x66),
+        },
+        accent: Color::srgb(0x007acc),
+        selection: Color { r: 0.0, g: 0.478, b: 0.8, a: 0.26 },
+        danger: Color::srgb(0xf14c4c),
+        ok: Color::srgb(0x89d185),
+    }
+}
 
 /// Desktop for two panes; below this the layout stacks into a single column
 /// with tabs (planned mobile/portrait mode).
@@ -34,6 +97,28 @@ const WIDE_BREAKPOINT: f32 = 760.0;
 
 /// Key for the periodic poll timer.
 const POLL_WAKE: WakeKey = WakeKey::new(1);
+
+/// Preset interface scales offered in the settings dialog (1.0 = 100 %).
+const SCALE_CHOICES: &[(&str, f32)] = &[
+    ("settings-scale-80", 0.8),
+    ("settings-scale-90", 0.9),
+    ("settings-scale-100", 1.0),
+    ("settings-scale-110", 1.1),
+    ("settings-scale-125", 1.25),
+    ("settings-scale-150", 1.5),
+];
+
+/// Flag stored in the system login item: the autostarted instance starts in
+/// the tray without showing the main window.
+const HIDDEN_FLAG: &str = "--hidden";
+
+/// Identity used for the per-user login item (`HKCU\...\Run` on Windows and
+/// the XDG autostart file on Linux).
+const AUTOSTART_APP_ID: &str = "FiLink";
+
+/// Tray menu item ids.
+const TRAY_SHOW_ID: &str = "show";
+const TRAY_QUIT_ID: &str = "quit";
 
 #[derive(Clone, Debug, PartialEq)]
 enum TransferStatus {
@@ -68,6 +153,11 @@ struct Transfer {
     total: u64,
     status: TransferStatus,
     retry: Option<Retry>,
+    /// Smoothed copy speed in bytes per second, measured between progress
+    /// events. Zero until there are two progress samples.
+    speed_bps: f64,
+    /// Time of the last progress sample (or queue time before the first one).
+    sample_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -85,7 +175,12 @@ struct Pane {
     entries: Vec<FileEntry>,
     total: u64,
     loading: bool,
+    /// Primary (and most recently clicked) selected entry.
     selected: Option<String>,
+    /// Additional entries selected with Ctrl+click.
+    multi_selected: std::collections::BTreeSet<String>,
+    /// Whether the `[..]` parent row is the keyboard/pointer selection.
+    parent_selected: bool,
     /// Folder history for the Back / Forward buttons (and Alt+Left/Right).
     history_back: Vec<String>,
     history_forward: Vec<String>,
@@ -106,22 +201,135 @@ impl Pane {
             .filter(move |entry| show_hidden || !entry.hidden)
     }
 
-    fn selected_entry(&self, show_hidden: bool) -> Option<&FileEntry> {
-        let path = self.selected.as_deref()?;
-        self.visible_entries(show_hidden)
-            .find(|e| e.path == path)
+    fn is_selected(&self, path: &str) -> bool {
+        self.selected.as_deref() == Some(path) || self.multi_selected.contains(path)
     }
 
-    fn select(&mut self, path: &str) {
-        self.selected = if self.selected.as_deref() == Some(path) {
-            None
+    fn selected_entries(&self, show_hidden: bool) -> Vec<&FileEntry> {
+        self.visible_entries(show_hidden)
+            .filter(|e| self.is_selected(&e.path))
+            .collect()
+    }
+
+    /// Plain click replaces the selection with a single entry.
+    fn select_only(&mut self, path: &str) {
+        self.selected = Some(path.to_string());
+        self.multi_selected.clear();
+        self.parent_selected = false;
+    }
+
+    /// Ctrl+click toggles an entry in the multi-selection.
+    fn toggle_selected(&mut self, path: &str) {
+        self.parent_selected = false;
+        if self.is_selected(path) {
+            if self.selected.as_deref() == Some(path) {
+                self.selected = self.multi_selected.iter().next().cloned();
+                if let Some(next) = self.selected.clone() {
+                    self.multi_selected.remove(&next);
+                }
+            } else {
+                self.multi_selected.remove(path);
+            }
+        } else if self.selected.is_none() {
+            self.selected = Some(path.to_string());
         } else {
-            Some(path.to_string())
+            self.multi_selected.insert(path.to_string());
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected = None;
+        self.multi_selected.clear();
+        self.parent_selected = false;
+    }
+
+    /// Put the selection/focus on the top row of the listing: the `[..]`
+    /// parent row when there is one, otherwise the first visible entry.
+    fn select_top(&mut self, show_hidden: bool) {
+        self.multi_selected.clear();
+        if self.parent.is_some() {
+            self.selected = None;
+            self.parent_selected = true;
+        } else {
+            let first = self
+                .visible_entries(show_hidden)
+                .next()
+                .map(|entry| entry.path.clone());
+            self.parent_selected = false;
+            self.selected = first;
+        }
+    }
+
+    /// Move the single selection with ArrowUp/ArrowDown through the visible
+    /// entries and the optional `[..]` parent row.
+    fn step_selection(&mut self, show_hidden: bool, step: i32) {
+        let paths: Vec<String> = self
+            .visible_entries(show_hidden)
+            .map(|e| e.path.clone())
+            .collect();
+        let has_parent = self.parent.is_some();
+        let parent_offset = usize::from(has_parent);
+        let len = paths.len() + parent_offset;
+        if len == 0 {
+            return;
+        }
+        let current = if self.parent_selected && has_parent {
+            Some(0)
+        } else {
+            let anchor = self.selected.as_ref().or_else(|| self.multi_selected.iter().next());
+            anchor
+                .and_then(|sel| paths.iter().position(|p| p == sel))
+                .map(|index| index + parent_offset)
         };
+        let next = match current {
+            Some(index) => (index as i32 + step).clamp(0, len as i32 - 1) as usize,
+            None if step >= 0 => 0,
+            None => len - 1,
+        };
+        self.multi_selected.clear();
+        if has_parent && next == 0 {
+            self.selected = None;
+            self.parent_selected = true;
+        } else {
+            self.parent_selected = false;
+            self.selected = Some(paths[next - parent_offset].clone());
+        }
+    }
+
+    /// Drop selected paths that are no longer present (or became hidden).
+    fn prune_selection(&mut self, show_hidden: bool) {
+        let invalid: Vec<String> = self
+            .selected
+            .iter()
+            .chain(self.multi_selected.iter())
+            .filter(|path| {
+                !self.entries.iter().any(|e| {
+                    &e.path == *path && (show_hidden || !e.hidden)
+                })
+            })
+            .cloned()
+            .collect();
+        if invalid.is_empty() {
+            return;
+        }
+        let invalid: std::collections::BTreeSet<&String> = invalid.iter().collect();
+        if self.selected.as_ref().is_some_and(|p| invalid.contains(p)) {
+            self.selected = None;
+        }
+        self.multi_selected.retain(|p| !invalid.contains(p));
+        if self.selected.is_none()
+            && let Some(next) = self.multi_selected.iter().next().cloned()
+        {
+            self.multi_selected.remove(&next);
+            self.selected = Some(next);
+        }
+        if self.selected.is_none() && self.multi_selected.is_empty() && self.parent.is_none() {
+            self.parent_selected = false;
+        }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MobileTab {
     Local,
     Remote,
@@ -134,29 +342,28 @@ enum OpSide {
     Remote,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PromptKind {
-    MkDir,
-    Rename,
-}
-
-/// A naming dialog in progress: "новая папка" or "переименовать".
+/// A rename dialog in progress.
 struct Prompt {
-    kind: PromptKind,
     side: OpSide,
-    /// Directory to create in (`MkDir`) or the entry being renamed (`Rename`).
+    /// The entry being renamed.
     path: String,
 }
 
 /// A pending delete confirmation.
 struct DeleteConfirm {
     side: OpSide,
-    entry: FileEntry,
+    entries: Vec<FileEntry>,
 }
 
 struct State {
     ready: bool,
     status: Option<ServerStatus>,
+    /// Currently configured shared directories (mirrors config / status so
+    /// settings edits are visible immediately even before the worker replies).
+    shares: Vec<SharedFolder>,
+    /// Whether the first saved configuration response already restored the
+    /// last local directory (later config updates must not jump the pane).
+    config_loaded: bool,
     devices: Vec<DiscoveredDevice>,
     selected_device: Option<String>,
 
@@ -176,11 +383,35 @@ struct State {
     toast: Option<Toast>,
 
     settings_open: bool,
+    /// Whether the separate shared-directories dialog is open.
+    shares_open: bool,
     alias_edit: TextEdit,
+
+    /// Saved appearance preference (system / light / dark).
+    theme: ThemePreference,
+    /// Saved interface scale factor (1.0 = 100 %).
+    ui_scale: f32,
+    /// Last theme sent to the native window chrome, so it is updated only
+    /// when the preference (or the loaded config) changes.
+    native_scheme: Option<ThemePreference>,
+
+    /// Whether FiLink is registered to start together with the system.
+    autostart: bool,
+    /// True while the login-item status query/update runs in the background.
+    autostart_busy: bool,
+
+    /// Tray icon handle; dropping it removes the icon, so it lives with the state.
+    _tray: Option<Tray>,
+    /// The close button hides the window to the tray instead of quitting.
+    close_to_tray: bool,
 
     prompt: Option<Prompt>,
     prompt_edit: TextEdit,
     confirm_delete: Option<DeleteConfirm>,
+
+    /// Pane whose top row should take keyboard focus after a directory change
+    /// (so focus stays in the list once the opened folder row disappears).
+    focus_list: Option<Panel>,
 
     /// Set by headless demo scenes: `setup` then skips the network worker.
     demo: bool,
@@ -194,6 +425,8 @@ impl State {
         State {
             ready: false,
             status: None,
+            shares: Vec::new(),
+            config_loaded: false,
             devices: Vec::new(),
             selected_device: None,
             local: Pane { path: "/".into(), ..Pane::default() },
@@ -206,10 +439,19 @@ impl State {
             transfer_seq: 0,
             toast: None,
             settings_open: false,
+            shares_open: false,
             alias_edit: TextEdit::default(),
+            theme: ThemePreference::System,
+            ui_scale: filink_core::DEFAULT_UI_SCALE,
+            native_scheme: None,
+            autostart: false,
+            autostart_busy: false,
+            _tray: None,
+            close_to_tray: false,
             prompt: None,
             prompt_edit: TextEdit::default(),
             confirm_delete: None,
+            focus_list: None,
             demo: false,
             service: None,
             handle: None,
@@ -290,14 +532,8 @@ impl State {
     /// invisible so file operations cannot target an unseen entry.
     fn toggle_hidden(&mut self) {
         self.show_hidden = !self.show_hidden;
-        if !self.show_hidden {
-            if self.local.selected_entry(true).is_some_and(|e| e.hidden) {
-                self.local.selected = None;
-            }
-            if self.remote.selected_entry(true).is_some_and(|e| e.hidden) {
-                self.remote.selected = None;
-            }
-        }
+        self.local.prune_selection(self.show_hidden);
+        self.remote.prune_selection(self.show_hidden);
     }
 
     /// User-initiated local navigation: records the old folder in history so
@@ -337,6 +573,18 @@ impl State {
     fn load_local(&mut self, path: &str) {
         self.local.loading = true;
         self.send(Command::BrowseLocal { path: path.to_string() });
+    }
+
+    /// Open a shared physical directory in the local panel by converting it to
+    /// the virtual path layout the host panel uses (`/C/...` on Windows).
+    fn open_share_in_local(&mut self, path: &std::path::Path) {
+        match filink_vfs::SystemVfs::virtual_path(path) {
+            Ok(virtual_path) => {
+                self.mobile_tab = MobileTab::Local;
+                self.navigate_local(&virtual_path);
+            }
+            Err(err) => self.toast(format!("Не удалось открыть каталог: {err}"), true),
+        }
     }
 
     fn remote_up(&mut self) {
@@ -434,15 +682,139 @@ impl State {
         }
     }
 
-    /// Single click / tap: select; double click or Enter: open. Directories
-    /// are always opened on a single activation as well, which is the tap
-    /// behaviour on touch devices.
+    /// Single click only selects a row; double click (or Enter) opens a
+    /// directory / selects a file.
+    fn select_entry(&mut self, which: Panel, path: &str) {
+        match which {
+            Panel::Local => {
+                self.active_side = OpSide::Local;
+                self.local.select_only(path);
+            }
+            Panel::Remote => {
+                self.active_side = OpSide::Remote;
+                self.remote.select_only(path);
+            }
+        }
+    }
+
+    /// Ctrl+click keeps the current selection and toggles one more row.
+    fn toggle_entry(&mut self, which: Panel, path: &str) {
+        match which {
+            Panel::Local => {
+                self.active_side = OpSide::Local;
+                self.local.toggle_selected(path);
+            }
+            Panel::Remote => {
+                self.active_side = OpSide::Remote;
+                self.remote.toggle_selected(path);
+            }
+        }
+    }
+
+    /// Select the `[..]` parent row in one pane.
+    fn select_parent(&mut self, which: Panel) {
+        match which {
+            Panel::Local => {
+                self.active_side = OpSide::Local;
+                self.local.clear_selection();
+                self.local.parent_selected = true;
+            }
+            Panel::Remote => {
+                self.active_side = OpSide::Remote;
+                self.remote.clear_selection();
+                self.remote.parent_selected = true;
+            }
+        }
+    }
+
+    /// Element key of the top row in a pane's list, for restoring keyboard
+    /// focus after the listing changes.
+    fn top_row_key(&self, which: Panel) -> Option<String> {
+        let pane = match which {
+            Panel::Local => &self.local,
+            Panel::Remote => &self.remote,
+        };
+        if pane.parent.is_some() {
+            return Some(
+                match which {
+                    Panel::Local => "l-parent",
+                    Panel::Remote => "r-parent",
+                }
+                .to_string(),
+            );
+        }
+        let prefix = match which {
+            Panel::Local => "l",
+            Panel::Remote => "r",
+        };
+        pane.visible_entries(self.show_hidden)
+            .next()
+            .map(|entry| format!("{prefix}-{}", entry.path))
+    }
+
+    /// ArrowUp/ArrowDown navigation in the active pane.
+    fn move_selection(&mut self, step: i32) {
+        match self.active_side {
+            OpSide::Local => self.local.step_selection(self.show_hidden, step),
+            OpSide::Remote => {
+                if self.selected_device.is_some() {
+                    self.remote.step_selection(self.show_hidden, step);
+                }
+            }
+        }
+    }
+
+    /// Enter in the active pane: open the selected directory, or go to the
+    /// parent through the selected `[..]` row.
+    fn activate_selection(&mut self) {
+        match self.active_side {
+            OpSide::Local => {
+                if self.local.parent_selected {
+                    self.local_up();
+                } else if let Some(path) = self.local.selected.clone()
+                    && let Some(entry) = self.local.entries.iter().find(|e| e.path == path)
+                    && entry.kind == EntryKind::Directory
+                {
+                    let dir = entry.path.clone();
+                    self.navigate_local(&dir);
+                }
+            }
+            OpSide::Remote => {
+                if self.selected_device.is_none() {
+                    return;
+                }
+                if self.remote.parent_selected {
+                    self.remote_up();
+                } else if let Some(path) = self.remote.selected.clone()
+                    && let Some(entry) = self.remote.entries.iter().find(|e| e.path == path)
+                    && entry.kind == EntryKind::Directory
+                {
+                    let dir = entry.path.clone();
+                    self.navigate_remote(&dir);
+                }
+            }
+        }
+    }
+
+    fn open_entry(&mut self, which: Panel, path: &str) {
+        let entry = match which {
+            Panel::Local => self.local.entries.iter().find(|e| e.path == path).cloned(),
+            Panel::Remote => self.remote.entries.iter().find(|e| e.path == path).cloned(),
+        };
+        if let Some(entry) = entry {
+            match which {
+                Panel::Local => self.activate_local(&entry),
+                Panel::Remote => self.activate_remote(&entry),
+            }
+        }
+    }
+
     fn activate_local(&mut self, entry: &FileEntry) {
         self.active_side = OpSide::Local;
         if entry.kind == EntryKind::Directory {
             self.navigate_local(&entry.path);
         } else {
-            self.local.selected = Some(entry.path.clone());
+            self.local.select_only(&entry.path);
         }
     }
 
@@ -451,7 +823,7 @@ impl State {
         if entry.kind == EntryKind::Directory {
             self.navigate_remote(&entry.path);
         } else {
-            self.remote.selected = Some(entry.path.clone());
+            self.remote.select_only(&entry.path);
         }
     }
 
@@ -474,6 +846,8 @@ impl State {
                 total: 0,
                 status: TransferStatus::Queued,
                 retry,
+                speed_bps: 0.0,
+                sample_ms: now_ms(),
             },
         );
         self.transfers.truncate(20);
@@ -485,22 +859,39 @@ impl State {
             self.toast("Сначала выберите устройство", true);
             return;
         };
-        let Some(entry) = self.remote.selected_entry(self.show_hidden).cloned() else {
+        let entries: Vec<FileEntry> = self
+            .remote
+            .selected_entries(self.show_hidden)
+            .into_iter()
+            .cloned()
+            .collect();
+        if entries.is_empty() {
             return;
-        };
+        }
         let dest_dir = self.local.path.clone();
-        let retry = Retry::Download {
-            fingerprint: fp.clone(),
-            remote_path: entry.path.clone(),
-            dest_dir: dest_dir.clone(),
-        };
-        let id = self.queue_transfer(Direction::Download, &entry.path, Some(retry));
-        self.send(Command::Download {
-            id,
-            fingerprint: fp,
-            remote_path: entry.path,
-            dest_dir,
-        });
+        for entry in entries {
+            let retry = Retry::Download {
+                fingerprint: fp.clone(),
+                remote_path: entry.path.clone(),
+                dest_dir: dest_dir.clone(),
+            };
+            let id = self.queue_transfer(Direction::Download, &entry.path, Some(retry));
+            self.send(Command::Download {
+                id,
+                fingerprint: fp.clone(),
+                remote_path: entry.path,
+                dest_dir: dest_dir.clone(),
+            });
+        }
+    }
+
+    /// Total Commander style F5: copy the selection from the active pane to
+    /// the other one (local -> device or device -> local).
+    fn copy_active(&mut self) {
+        match self.active_side {
+            OpSide::Local => self.upload_selected(),
+            OpSide::Remote => self.download_selected(),
+        }
     }
 
     fn upload_selected(&mut self) {
@@ -508,23 +899,31 @@ impl State {
             self.toast("Сначала выберите устройство", true);
             return;
         };
-        let Some(entry) = self.local.selected_entry(self.show_hidden).cloned() else {
+        let entries: Vec<FileEntry> = self
+            .local
+            .selected_entries(self.show_hidden)
+            .into_iter()
+            .cloned()
+            .collect();
+        if entries.is_empty() {
             self.toast("Выберите файл или папку в локальной панели", true);
             return;
-        };
+        }
         let remote_dir = self.remote.path.clone();
-        let retry = Retry::Upload {
-            fingerprint: fp.clone(),
-            local_path: entry.path.clone(),
-            remote_dir: remote_dir.clone(),
-        };
-        let id = self.queue_transfer(Direction::Upload, &entry.path, Some(retry));
-        self.send(Command::Upload {
-            id,
-            fingerprint: fp,
-            local_path: entry.path,
-            remote_dir,
-        });
+        for entry in entries {
+            let retry = Retry::Upload {
+                fingerprint: fp.clone(),
+                local_path: entry.path.clone(),
+                remote_dir: remote_dir.clone(),
+            };
+            let id = self.queue_transfer(Direction::Upload, &entry.path, Some(retry));
+            self.send(Command::Upload {
+                id,
+                fingerprint: fp.clone(),
+                local_path: entry.path,
+                remote_dir: remote_dir.clone(),
+            });
+        }
     }
 
     /// Ask the worker to cancel a queued or running transfer.
@@ -535,6 +934,7 @@ impl State {
     /// Start a failed or cancelled transfer again as a fresh queue entry.
     /// The core picks up the staging part left by the previous attempt, so a
     /// file continues from the bytes it already has.
+    #[allow(dead_code)]
     fn retry_transfer(&mut self, id: &str) {
         let Some(transfer) = self.transfers.iter().find(|t| t.id == id) else {
             return;
@@ -559,7 +959,7 @@ impl State {
         self.send(if running { Command::Stop } else { Command::Start });
     }
 
-    // ----- filesystem mutations (new folder, rename, delete) ----------------
+    // ----- filesystem mutations (rename, delete) ----------------------------
 
     /// Peer fingerprint for a remote operation, `None` for the local pane.
     fn side_fingerprint(&self, side: OpSide) -> Option<String> {
@@ -576,34 +976,18 @@ impl State {
         }
     }
 
-    /// Open the name dialog for a new folder in the pane's current directory.
-    fn open_mkdir(&mut self, side: OpSide) {
-        if side == OpSide::Remote && self.selected_device.is_none() {
-            return;
-        }
-        self.prompt_edit.replace_text("");
-        self.prompt = Some(Prompt {
-            kind: PromptKind::MkDir,
-            side,
-            path: self.side_pane(side).path.clone(),
-        });
-    }
-
-    /// Open the rename dialog for the selected entry.
+    /// Open the rename dialog for the single selected entry.
     fn open_rename(&mut self, side: OpSide) {
-        let Some(entry) = self
-            .side_pane(side)
-            .selected_entry(self.show_hidden)
-            .cloned()
-        else {
+        let entries = self.side_pane(side).selected_entries(self.show_hidden);
+        let [entry] = entries.as_slice() else {
             return;
         };
+        let entry = (*entry).clone();
         if side == OpSide::Remote && self.selected_device.is_none() {
             return;
         }
         self.prompt_edit.replace_text(entry.name.clone());
         self.prompt = Some(Prompt {
-            kind: PromptKind::Rename,
             side,
             path: entry.path,
         });
@@ -623,42 +1007,35 @@ impl State {
             return;
         }
         let fingerprint = self.side_fingerprint(prompt.side);
-        match prompt.kind {
-            PromptKind::MkDir => self.send(Command::MakeDir {
-                fingerprint,
-                parent: prompt.path,
-                name,
-            }),
-            PromptKind::Rename => {
-                let Some(parent) = filink_protocol::parent_of(&prompt.path) else {
-                    return;
-                };
-                let to = filink_protocol::child_path(&parent, &name);
-                if to == prompt.path {
-                    return; // unchanged
-                }
-                self.send(Command::Rename {
-                    fingerprint,
-                    from: prompt.path,
-                    to,
-                });
-            }
-        }
-    }
-
-    /// Ask for confirmation before deleting the selected entry.
-    fn ask_delete(&mut self, side: OpSide) {
-        let Some(entry) = self
-            .side_pane(side)
-            .selected_entry(self.show_hidden)
-            .cloned()
-        else {
+        let Some(parent) = filink_protocol::parent_of(&prompt.path) else {
             return;
         };
+        let to = filink_protocol::child_path(&parent, &name);
+        if to == prompt.path {
+            return; // unchanged
+        }
+        self.send(Command::Rename {
+            fingerprint,
+            from: prompt.path,
+            to,
+        });
+    }
+
+    /// Ask for confirmation before deleting the selected entries.
+    fn ask_delete(&mut self, side: OpSide) {
+        let entries: Vec<FileEntry> = self
+            .side_pane(side)
+            .selected_entries(self.show_hidden)
+            .into_iter()
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
         if side == OpSide::Remote && self.selected_device.is_none() {
             return;
         }
-        self.confirm_delete = Some(DeleteConfirm { side, entry });
+        self.confirm_delete = Some(DeleteConfirm { side, entries });
     }
 
     fn confirm_delete_now(&mut self) {
@@ -667,10 +1044,12 @@ impl State {
         if confirm.side == OpSide::Remote && fingerprint.is_none() {
             return;
         }
-        self.send(Command::Delete {
-            fingerprint,
-            path: confirm.entry.path,
-        });
+        for entry in confirm.entries {
+            self.send(Command::Delete {
+                fingerprint: fingerprint.clone(),
+                path: entry.path,
+            });
+        }
     }
 
     /// Re-read both panes after a mutation; the listings are cheap to fetch.
@@ -682,6 +1061,51 @@ impl State {
             let remote_path = self.remote.path.clone();
             self.remote.loading = true;
             self.send(Command::BrowsePeer { fingerprint: fp, path: remote_path });
+        }
+    }
+
+    /// Update a transfer's progress and derive its copy speed from the time
+    /// and bytes elapsed since the previous progress sample.
+    fn apply_transfer_progress(
+        &mut self,
+        id: String,
+        direction: Direction,
+        path: String,
+        done: u64,
+        total: u64,
+        now: u64,
+    ) {
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+            let elapsed_ms = now.saturating_sub(t.sample_ms);
+            let delta_bytes = done.saturating_sub(t.done);
+            if elapsed_ms > 0 && delta_bytes > 0 {
+                let instant = delta_bytes as f64 * 1000.0 / elapsed_ms as f64;
+                t.speed_bps = if t.speed_bps > 0.0 {
+                    t.speed_bps * 0.6 + instant * 0.4
+                } else {
+                    instant
+                };
+            }
+            t.sample_ms = now;
+            t.done = done;
+            t.total = total;
+            t.status = TransferStatus::Active;
+        } else {
+            self.transfers.insert(
+                0,
+                Transfer {
+                    id,
+                    direction,
+                    path,
+                    done,
+                    total,
+                    status: TransferStatus::Active,
+                    retry: None,
+                    speed_bps: 0.0,
+                    sample_ms: now,
+                },
+            );
+            self.transfers.truncate(20);
         }
     }
 
@@ -715,25 +1139,7 @@ impl State {
                 self.send(Command::Rescan);
             }
             CoreEvent::TransferProgress { id, direction, path, done, total } => {
-                if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
-                    t.done = done;
-                    t.total = total;
-                    t.status = TransferStatus::Active;
-                } else {
-                    self.transfers.insert(
-                        0,
-                        Transfer {
-                            id,
-                            direction,
-                            path,
-                            done,
-                            total,
-                            status: TransferStatus::Active,
-                            retry: None,
-                        },
-                    );
-                    self.transfers.truncate(20);
-                }
+                self.apply_transfer_progress(id, direction, path, done, total, now_ms());
             }
             CoreEvent::TransferDone { id, direction, path } => {
                 self.transfer_finished(&id, direction, &path);
@@ -770,6 +1176,8 @@ impl State {
                     total: 0,
                     status: TransferStatus::Done,
                     retry: None,
+                    speed_bps: 0.0,
+                    sample_ms: now_ms(),
                 },
             );
             self.transfers.truncate(20);
@@ -819,6 +1227,8 @@ impl State {
                     total: 0,
                     status: TransferStatus::Failed(error.clone()),
                     retry: None,
+                    speed_bps: 0.0,
+                    sample_ms: now_ms(),
                 },
             );
             self.transfers.truncate(20);
@@ -848,6 +1258,8 @@ impl State {
                     total: 0,
                     status: TransferStatus::Cancelled,
                     retry: None,
+                    speed_bps: 0.0,
+                    sample_ms: now_ms(),
                 },
             );
             self.transfers.truncate(20);
@@ -858,6 +1270,7 @@ impl State {
         match response {
             Response::Snapshot(snapshot) => {
                 if let Some(status) = snapshot.status {
+                    self.shares = status.shares.clone();
                     self.status = Some(status);
                 }
                 // The worker's own table is authoritative (it is fed by
@@ -874,18 +1287,24 @@ impl State {
                 }
             }
             Response::Server(Ok(status)) => {
+                self.shares = status.shares.clone();
                 self.status = Some(status);
             }
             Response::Server(Err(err)) => self.toast(err, true),
             Response::Local(Ok(page)) => {
+                let changed_dir = self.local.path != page.path;
+                let opened = page.path.clone();
                 self.local.path = page.path;
                 self.local.parent = page.parent;
                 self.local.total = page.total;
                 self.local.entries = page.entries;
-                if let Some(sel) = &self.local.selected
-                    && !self.local.entries.iter().any(|e| &e.path == sel)
-                {
-                    self.local.selected = None;
+                if changed_dir {
+                    self.local.select_top(self.show_hidden);
+                    self.focus_list = Some(Panel::Local);
+                    // Remember the host's last opened directory in filink.json.
+                    self.send(Command::SetLastLocalPath { path: opened });
+                } else {
+                    self.local.prune_selection(self.show_hidden);
                 }
                 self.local.loading = false;
             }
@@ -894,11 +1313,17 @@ impl State {
                 self.toast(format!("Не удалось прочитать каталог: {err}"), true);
             }
             Response::Remote(Ok(page)) => {
+                let changed_dir = self.remote.path != page.path;
                 self.remote.path = page.path;
                 self.remote.parent = page.parent;
                 self.remote.total = page.total;
                 self.remote.entries = page.entries;
-                self.remote.selected = None;
+                if changed_dir {
+                    self.remote.select_top(self.show_hidden);
+                    self.focus_list = Some(Panel::Remote);
+                } else {
+                    self.remote.clear_selection();
+                }
                 self.remote.loading = false;
             }
             Response::Remote(Err(err)) => {
@@ -932,22 +1357,29 @@ impl State {
                 }
             }
             Response::Config(Ok(config)) => {
-                let new_root = config.shared_root.display().to_string();
-                let root_changed = self
-                    .status
-                    .as_ref()
-                    .is_none_or(|st| st.root != new_root);
+                let first_config = !self.config_loaded;
+                self.config_loaded = true;
                 if let Some(status) = &mut self.status {
                     status.alias = config.alias;
-                    status.root = new_root;
-                    status.writable = config.allow_writes;
+                    status.shares = config.shares.clone();
                 }
+                self.shares = config.shares;
+                self.theme = config.theme;
+                self.ui_scale = clamp_ui_scale(config.ui_scale);
                 self.send(Command::Rescan);
-                if root_changed {
-                    // The local panel shows the shared folder; its old listing
-                    // belongs to the previous root. Start over at "/".
-                    self.local = Pane { path: "/".into(), loading: true, ..Pane::default() };
-                    self.send(Command::BrowseLocal { path: "/".into() });
+                if first_config {
+                    // Reopen the local directory remembered in filink.json.
+                    let path = if config.last_local_path.trim().is_empty() {
+                        "/".to_string()
+                    } else {
+                        config.last_local_path
+                    };
+                    self.local = Pane {
+                        path: path.clone(),
+                        loading: true,
+                        ..Pane::default()
+                    };
+                    self.send(Command::BrowseLocal { path });
                 }
             }
             Response::Config(Err(err)) => self.toast(err, true),
@@ -968,6 +1400,22 @@ fn resolve_typed_path(current: &str, input: &str) -> Result<String, String> {
         return Err("путь не указан".to_string());
     }
     let normalized = trimmed.replace('\\', "/");
+    // Windows drive paths typed by the user (`C:\Users\Paul`) map to the local
+    // panel's virtual drive layout (`/C/Users/Paul`).
+    let normalized = {
+        let bytes = normalized.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            let rest = normalized[2..].trim_start_matches('/');
+            if rest.is_empty() {
+                format!("/{drive}")
+            } else {
+                format!("/{drive}/{rest}")
+            }
+        } else {
+            normalized
+        }
+    };
     let mut segments: Vec<String> = if normalized.starts_with('/') {
         Vec::new()
     } else {
@@ -1009,8 +1457,7 @@ fn path_segments(path: &str) -> Vec<(String, String)> {
 /// Turn the worker's error strings into something a person can act on.
 fn friendly_error(err: &str) -> String {
     if err.contains("403") || err.contains("forbidden") || err.contains("permission denied") {
-        return "Устройство запретило изменение: включите «Разрешить запись другим» в его настройках"
-            .to_string();
+        return "Устройство запретило изменение: каталог открыт только для чтения".to_string();
     }
     if err.contains("already exists") {
         return "Такое имя уже занято".to_string();
@@ -1038,16 +1485,56 @@ fn setup(state: &mut State, _waker: rune::Waker) {
     }
     let config_dir = service::default_config_dir();
     state.service = Some(Service::start(config_dir));
-    // Load the shared folder right away; without this the local pane stays
-    // empty until the user presses "Обновить".
+    // Start with the root; the first saved config response reopens the last
+    // directory remembered in filink.json.
     state.load_local("/");
+    // The login-item registry/autostart file is read off the UI thread.
+    if let Some(handle) = state.handle.clone() {
+        std::thread::spawn(move || {
+            let status = rune::login_item::status_with(&autostart_options());
+            handle.update(move |s, _| {
+                if !s.autostart_busy {
+                    s.autostart = status.is_enabled();
+                }
+            });
+        });
+    }
+}
+
+/// The window close button (X, Alt+F4) does not quit FiLink: the window is
+/// hidden and the app keeps running in the tray. A real quit comes from the
+/// tray menu (`AppHandle::quit`) or from the OS session ending.
+fn on_close_request(state: &mut State, _tx: &mut Tx) -> CloseResponse {
+    if !should_hide_to_tray(state) {
+        return CloseResponse::Close;
+    }
+    if let Some(handle) = &state.handle {
+        handle.hide();
+    }
+    CloseResponse::Defer
+}
+
+fn should_hide_to_tray(state: &State) -> bool {
+    state.close_to_tray && !rune::quitting()
 }
 
 fn poll(state: &mut State, _now: f64, tx: &mut Tx) -> bool {
     let mut changed = state.pump();
+    if let Some(which) = state.focus_list.take() {
+        if let Some(key) = state.top_row_key(which) {
+            tx.focus(key, false);
+        }
+        changed = true;
+    }
     if !state.ready {
         state.ready = true;
         changed = true;
+    }
+    // Keep native window chrome (titlebar/dialogs on some platforms) in sync
+    // with the chosen theme, including a preference loaded from config.json.
+    if state.native_scheme != Some(state.theme) {
+        tx.set_color_scheme(native_color_scheme(state.theme));
+        state.native_scheme = Some(state.theme);
     }
     if let Some(toast) = &state.toast
         && now_ms() >= toast.until_ms
@@ -1071,8 +1558,60 @@ fn poll(state: &mut State, _now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Up/Down move the selection in the active pane, Enter opens the selected
+/// directory (or goes up through `[..]`). Runs before focused rows consume
+/// keys, and ignores text fields/dialogs.
+fn navigation_key(state: &mut State, ev: &KeyEvent, tx: &Tx) -> bool {
+    if state.prompt.is_some()
+        || state.confirm_delete.is_some()
+        || state.settings_open
+        || state.shares_open
+        || state.path_edit.is_some()
+        || tx.text_focused()
+    {
+        return false;
+    }
+    let focused = tx.focused();
+    let in_list = focused.is_none()
+        || focused.is_some_and(|key| {
+            key.starts_with("l-")
+                || key.starts_with("r-")
+                || key == "l-parent"
+                || key == "r-parent"
+        });
+    if !in_list {
+        return false;
+    }
+    if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo || ev.mods.shift {
+        return false;
+    }
+    match ev.key {
+        Key::Up => {
+            state.move_selection(-1);
+            true
+        }
+        Key::Down => {
+            state.move_selection(1);
+            true
+        }
+        Key::Enter => {
+            if !tx.key_repeat() {
+                state.activate_selection();
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn on_key(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let modal = state.prompt.is_some() || state.confirm_delete.is_some() || state.settings_open;
+    if navigation_key(state, ev, tx) {
+        return true;
+    }
+    let modal = state.prompt.is_some()
+        || state.confirm_delete.is_some()
+        || state.settings_open
+        || state.shares_open;
 
     if ev.mods.cmd || ev.mods.ctrl {
         if ev.key == Key::Function(5) {
@@ -1101,6 +1640,10 @@ fn on_key(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             state.active_up();
             return true;
         }
+        if plain && ev.key == Key::Function(5) {
+            state.copy_active();
+            return true;
+        }
         if matches!(ev.key, Key::BrowserBack) {
             state.active_back();
             return true;
@@ -1124,13 +1667,13 @@ fn on_key(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             state.settings_open = false;
             true
         }
+        Key::Escape if state.shares_open => {
+            state.shares_open = false;
+            true
+        }
         Key::Escape if state.path_edit.is_some() => {
             state.path_edit = None;
             tx.blur();
-            true
-        }
-        Key::Function(5) => {
-            state.refresh();
             true
         }
         _ => false,
@@ -1142,16 +1685,22 @@ fn on_key(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 // ---------------------------------------------------------------------------
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let dark = cx.system_dark();
-    let t = tok::theme(dark);
-    let width = cx.window_size().0;
+    // Interface scale is applied as page zoom: layout is computed in a window
+    // 1/k as many points across, everything is painted k times larger.
+    cx.zoom(clamp_ui_scale(s.ui_scale));
+    let dark = s.theme.is_dark(cx.system_dark());
+    let t = app_theme(dark);
+    // Text fields and unstyled icons read the default foreground colour; without
+    // this they draw white (unreadable in the light theme).
+    cx.foreground(t.text);
+    let (width, height) = cx.window_size();
     let [top, right, bottom, left] = cx.safe_area();
     let wide = width >= WIDE_BREAKPOINT;
 
     let body: El = if wide {
-        wide_body(s, cx, t)
+        wide_body(s, cx, t, dark)
     } else {
-        narrow_body(s, cx, t)
+        narrow_body(s, cx, t, dark)
     };
 
     let mut root = col()
@@ -1163,7 +1712,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pb(bottom.max(cx.keyboard_inset()))
         .pl(left)
         .fill(t.bg)
+        .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            navigation_key(s, ev, tx)
+        })
         .child(topbar(s, cx, t, wide))
+        .child(shares_strip(s, t))
         .child(body);
 
     if let Some(prompt) = &s.prompt {
@@ -1173,14 +1726,106 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         root = root.child(delete_modal(confirm, t));
     }
     if s.settings_open {
-        root = root.child(settings_modal(s, t));
+        root = root.child(settings_modal(s, t, height));
+    }
+    if s.shares_open {
+        root = root.child(shares_modal(s, t, height));
     }
     root
 }
 
+/// Short description for the local pane header: the host always browses the
+/// whole PC, while the share count hints at what peers can see.
+fn shares_summary(shares: &[SharedFolder]) -> String {
+    match shares {
+        [] => "весь компьютер".to_string(),
+        [only] => format!("весь компьютер · открыт {}", only.path.display()),
+        many => format!("весь компьютер · открыто {} каталогов", many.len()),
+    }
+}
+
+/// Last path component for a compact share chip (full path stays in the
+/// tooltip and in the share access dialog).
+fn share_display_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Main-page strip with the configured shared directories. Clicking a chip
+/// opens that directory in the local panel.
+fn shares_strip(s: &State, t: AppTheme) -> El {
+    let mut strip = row()
+        .key("shares-strip")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .fill(t.card)
+        .border(1.0, t.separator)
+        .child(
+            text("Доступные каталоги")
+                .font(type_::SECTION)
+                .color(t.text_secondary),
+        );
+
+    if s.shares.is_empty() {
+        strip = strip.child(
+            text("каталоги ещё не открыты")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+
+    for (index, share) in s.shares.iter().enumerate() {
+        let path = share.path.clone();
+        let full = share.path.display().to_string();
+        let name = share_display_name(&share.path);
+        let writable = share.access.is_writable();
+        let mode = if writable { "чтение и запись" } else { "чтение" };
+        let chip = row()
+            .key(format!("share-link-{index}"))
+            .role("button")
+            .label(format!("Открыть каталог {full} в локальной панели"))
+            .help(format!("{full} · {mode}"))
+            .focusable(true)
+            .focus_on_press()
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .h(30.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .radius(radius::MD)
+            .fill(t.bg)
+            .border(1.0, t.card_border)
+            .hover_fill(t.hover)
+            .press_fill(t.press)
+            .on_press(move |s: &mut State| s.open_share_in_local(&path))
+            .child(icon_folder(t.accent))
+            .child(
+                text(name)
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .truncate()
+                    .max_w(180.0),
+            )
+            .child(
+                text(mode)
+                    .font(type_::MONO_CAPTION)
+                    .color(t.text_secondary),
+            );
+        strip = strip.child(chip);
+    }
+    strip
+}
+
 // ----- top bar -------------------------------------------------------------
 
-fn topbar(s: &State, cx: &mut Cx<State>, t: Theme, wide: bool) -> El {
+fn topbar(s: &State, cx: &mut Cx<State>, t: AppTheme, wide: bool) -> El {
     let running = s.status.as_ref().is_some_and(|st| st.running);
     let alias = s
         .status
@@ -1193,7 +1838,7 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: Theme, wide: bool) -> El {
     let dot = el()
         .size(8.0, 8.0)
         .radius(4.0)
-        .fill(if running { OK } else { t.text_secondary.alpha(0.5) });
+        .fill(if running { t.ok } else { t.text_secondary.alpha(0.5) });
     let status_text = text(if running {
         format!("приём · порт {port}")
     } else {
@@ -1209,6 +1854,13 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: Theme, wide: bool) -> El {
     )
     .on_press(|s: &mut State| s.toggle_server());
 
+    let shares_button = icon_button(
+        "shares",
+        icon_folder(t.text_secondary),
+        "Доступ к каталогам ПК",
+        t,
+        |s: &mut State, _| toggle_shares_modal(s),
+    );
     let gear = icon_button("settings", icon_settings(t.text_secondary), "Настройки", t, |s: &mut State, _| {
         if s.settings_open {
             s.settings_open = false;
@@ -1224,7 +1876,7 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: Theme, wide: bool) -> El {
             el()
                 .size(22.0, 22.0)
                 .radius(6.0)
-                .fill(ACCENT)
+                .fill(t.accent)
                 .center()
                 .child(text("F").font(type_::LABEL).color(Color::WHITE)),
         )
@@ -1250,7 +1902,7 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: Theme, wide: bool) -> El {
 
     let mut right = row().gap(8.0).center_y().child(dot).child(status_text).child(toggle);
     if wide {
-        right = right.child(gear);
+        right = right.child(shares_button).child(gear);
     }
 
     let mut bar = row()
@@ -1266,20 +1918,29 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: Theme, wide: bool) -> El {
         .child(right);
 
     if !wide {
-        // Keep the gear reachable on narrow screens next to the toggle.
-        bar = bar.child(spacer().shrink()).child(icon_button(
-            "settings",
-            icon_settings(t.text_secondary),
-            "Настройки",
-            t,
-            |s: &mut State, _| {
-                if s.settings_open {
-                    s.settings_open = false;
-                } else {
-                    open_settings(s);
-                }
-            },
-        ));
+        // Keep both dialog buttons reachable on narrow screens next to the toggle.
+        bar = bar
+            .child(spacer().shrink())
+            .child(icon_button(
+                "shares",
+                icon_folder(t.text_secondary),
+                "Доступ к каталогам ПК",
+                t,
+                |s: &mut State, _| toggle_shares_modal(s),
+            ))
+            .child(icon_button(
+                "settings",
+                icon_settings(t.text_secondary),
+                "Настройки",
+                t,
+                |s: &mut State, _| {
+                    if s.settings_open {
+                        s.settings_open = false;
+                    } else {
+                        open_settings(s);
+                    }
+                },
+            ));
     }
     let _ = cx;
     bar.border(1.0, t.separator)
@@ -1287,14 +1948,15 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: Theme, wide: bool) -> El {
 
 // ----- wide (desktop) layout: devices + two panes + transfers -------------
 
-fn wide_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
+fn wide_body(s: &State, cx: &mut Cx<State>, t: AppTheme, dark: bool) -> El {
+    // Total Commander style: the two panes touch each other with no gap or
+    // column between them; the copy action lives in the bottom bar.
     let panes = row()
+        .key("panes")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(8.0)
         .child(pane_view(s, Panel::Local, t, true))
-        .child(transfer_column(s, t))
         .child(pane_view(s, Panel::Remote, t, true));
 
     let mut body = col()
@@ -1305,9 +1967,10 @@ fn wide_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
         .px(12.0)
         .pb(10.0)
         .gap(10.0)
-        .child(devices_strip(s, cx, t))
+        .child(devices_strip(s, cx, t, dark))
         .child(panes)
-        .child(transfers_view(s, t, true));
+        .child(transfers_view(s, t, true))
+        .child(copy_bar(s, t));
     if let Some(toast) = &s.toast {
         // Overlay the toast at the bottom-right, above the transfer strip.
         body = body.child(toast_view(toast, t));
@@ -1316,7 +1979,7 @@ fn wide_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
 }
 
 /// One compact row of discovered devices; the selected one is highlighted.
-fn devices_strip(s: &State, _cx: &mut Cx<State>, t: Theme) -> El {
+fn devices_strip(s: &State, _cx: &mut Cx<State>, t: AppTheme, dark: bool) -> El {
     let mut strip = row().key("devices")
         .w_full()
         .h(40.0)
@@ -1339,8 +2002,8 @@ fn devices_strip(s: &State, _cx: &mut Cx<State>, t: Theme) -> El {
         for device in &s.devices {
             let fp = device.info.fingerprint.clone();
             let selected = s.selected_device.as_deref() == Some(fp.as_str());
-            let fill = if selected { ACCENT.alpha(if t.text == tok::theme(true).text { 0.22 } else { 0.14 }) } else { t.card };
-            let border = if selected { ACCENT.alpha(0.6) } else { t.card_border };
+            let fill = if selected { t.accent.alpha(if dark { 0.22 } else { 0.14 }) } else { t.card };
+            let border = if selected { t.accent.alpha(0.6) } else { t.card_border };
             let chip = row()
                 .key(format!("device-{fp}"))
                 .role("button")
@@ -1400,21 +2063,18 @@ fn devices_strip(s: &State, _cx: &mut Cx<State>, t: Theme) -> El {
         )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Panel {
     Local,
     Remote,
 }
 
-fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
+fn pane_view(s: &State, which: Panel, t: AppTheme, wide: bool) -> El {
     let (pane, title, subtitle): (&Pane, String, String) = match which {
         Panel::Local => (
             &s.local,
             "Локально".to_string(),
-            s.status
-                .as_ref()
-                .map(|st| st.root.clone())
-                .unwrap_or_else(|| "…".into()),
+            shares_summary(&s.shares),
         ),
         Panel::Remote => {
             let title = s
@@ -1433,46 +2093,11 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
         Panel::Local => OpSide::Local,
         Panel::Remote => OpSide::Remote,
     };
-    let can_up = pane.parent.is_some();
-    let back = icon_button(
-        if which == Panel::Local { "local-back" } else { "remote-back" },
-        icon_arrow_left(t.text_secondary),
-        "Назад (Alt+←)",
-        t,
-        move |s: &mut State, _| match which {
-            Panel::Local => s.local_back(),
-            Panel::Remote => s.remote_back(),
-        },
-    )
-    .disabled(pane.history_back.is_empty());
-    let forward = icon_button(
-        if which == Panel::Local { "local-forward" } else { "remote-forward" },
-        icon_arrow_right(t.text_secondary),
-        "Вперёд (Alt+→)",
-        t,
-        move |s: &mut State, _| match which {
-            Panel::Local => s.local_forward(),
-            Panel::Remote => s.remote_forward(),
-        },
-    )
-    .disabled(pane.history_forward.is_empty());
-    let up = icon_button(
-        if which == Panel::Local { "local-up" } else { "remote-up" },
-        icon_arrow_up(t.text_secondary),
-        "На уровень выше (Backspace)",
-        t,
-        move |s: &mut State, _| match which {
-            Panel::Local => s.local_up(),
-            Panel::Remote => s.remote_up(),
-        },
-    )
-    .disabled(!can_up);
 
     let header = row()
         .w_full()
         .h(42.0)
         .px(12.0)
-        .gap(4.0)
         .center_y()
         .child(
             col()
@@ -1486,14 +2111,22 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
                         .color(t.text_secondary)
                         .truncate(),
                 ),
-        )
-        .child(back)
-        .child(forward)
-        .child(up);
+        );
 
     let pathbar = path_bar(s, which, side, pane, t);
 
     let body = pane_list(s, which, pane, t);
+
+    // Joined desktop panes keep rounded outer corners and share a straight
+    // border in the middle, like Total Commander's two file lists.
+    let corners = if wide {
+        match which {
+            Panel::Local => [radius::LG, 0.0, 0.0, radius::LG],
+            Panel::Remote => [0.0, radius::LG, radius::LG, 0.0],
+        }
+    } else {
+        [radius::LG; 4]
+    };
 
     let mut card = col()
         .key(if which == Panel::Local { "local-pane" } else { "remote-pane" })
@@ -1504,17 +2137,17 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
         .h_full()
         .min_h(0.0)
         .min_w(0.0)
-        .radius(radius::LG)
+        .corners(corners)
         .fill(t.card)
         .border(
             1.0,
             if s.active_side == side {
-                ACCENT.alpha(0.45)
+                t.accent.alpha(0.45)
             } else {
                 t.card_border
             },
         )
-        .clip_rounded(radius::LG)
+        .clip_corners(corners)
         .child(header)
         .child(pathbar)
         .child(body);
@@ -1529,7 +2162,7 @@ fn pane_view(s: &State, which: Panel, t: Theme, wide: bool) -> El {
 }
 
 /// Breadcrumb path bar with an inline editor (click the pencil / Ctrl+L).
-fn path_bar(s: &State, which: Panel, side: OpSide, pane: &Pane, t: Theme) -> El {
+fn path_bar(s: &State, which: Panel, side: OpSide, pane: &Pane, t: AppTheme) -> El {
     let editable = which == Panel::Local || s.selected_device().is_some();
     let editing = s.path_edit.as_ref().filter(|edit| edit.side == side);
 
@@ -1565,8 +2198,8 @@ fn path_bar(s: &State, which: Panel, side: OpSide, pane: &Pane, t: Theme) -> El 
             .px(6.0)
             .radius(radius::SM)
             .fill(t.bg)
-            .border(1.0, ACCENT.alpha(0.6))
-            .focus_border(ACCENT)
+            .border(1.0, t.accent.alpha(0.6))
+            .focus_border(t.accent)
             .on_edit(|s: &mut State| {
                 &mut s.path_edit.as_mut().expect("path editor").edit
             })
@@ -1630,7 +2263,7 @@ fn path_bar(s: &State, which: Panel, side: OpSide, pane: &Pane, t: Theme) -> El 
                 .child(
                     text(label)
                         .font(type_::MONO_CAPTION)
-                        .color(if is_current { ACCENT } else { t.text })
+                        .color(if is_current { t.accent } else { t.text })
                         .truncate()
                         .max_w(140.0),
                 );
@@ -1657,7 +2290,7 @@ fn path_bar(s: &State, which: Panel, side: OpSide, pane: &Pane, t: Theme) -> El 
     }
 }
 
-fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
+fn pane_list(s: &State, which: Panel, pane: &Pane, t: AppTheme) -> El {
     let side = if which == Panel::Local { OpSide::Local } else { OpSide::Remote };
     let empty = if which == Panel::Local {
         "Папка пуста"
@@ -1688,13 +2321,24 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
     } else {
         let now = now_ms();
         let mut list = col().key(format!("list-{}", pane.path)).w_full().gap(1.0);
-        // Total Commander style "[..]" row at the top: one click goes to
-        // the parent folder, even when the current folder is empty.
+        // Total Commander style "[..]" row at the top: double click (or
+        // Enter) goes to the parent folder, even when the current folder is
+        // empty.
         if pane.parent.is_some() {
-            list = list.child(parent_row(which, t).on_press(move |s: &mut State| match which {
+            let up = move |s: &mut State| match which {
                 Panel::Local => s.local_up(),
                 Panel::Remote => s.remote_up(),
-            }));
+            };
+            list = list.child(
+                parent_row(which, pane.parent_selected, t)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.select_parent(which);
+                        if tx.press_clicks() == 0 {
+                            up(s);
+                        }
+                    })
+                    .on_double_press(up),
+            );
         }
         if visible_count == 0 {
             list = list.child(
@@ -1707,28 +2351,22 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
             );
         }
         for entry in pane.visible_entries(s.show_hidden) {
-            let selected = pane.selected.as_deref() == Some(entry.path.as_str());
-            let path = entry.path.clone();
+            let selected = pane.is_selected(&entry.path);
+            let select_path = entry.path.clone();
+            let open_path = entry.path.clone();
+            let toggle_path = entry.path.clone();
             let row_el = file_row(entry, selected, now, t, which)
-                .on_press(move |s: &mut State| match which {
-                    Panel::Local => {
-                        s.active_side = OpSide::Local;
-                        let entry = s.local.entries.iter().find(|e| e.path == path).cloned();
-                        match entry {
-                            Some(e) if e.kind != EntryKind::Directory => s.local.select(&e.path),
-                            Some(e) => s.activate_local(&e),
-                            None => {}
-                        }
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.select_entry(which, &select_path);
+                    // Keyboard activation (Enter) opens immediately; pointer
+                    // presses only select and wait for on_double_press.
+                    if tx.press_clicks() == 0 {
+                        s.open_entry(which, &select_path);
                     }
-                    Panel::Remote => {
-                        s.active_side = OpSide::Remote;
-                        let entry = s.remote.entries.iter().find(|e| e.path == path).cloned();
-                        match entry {
-                            Some(e) if e.kind != EntryKind::Directory => s.remote.select(&e.path),
-                            Some(e) => s.activate_remote(&e),
-                            None => {}
-                        }
-                    }
+                })
+                .on_double_press(move |s: &mut State| s.open_entry(which, &open_path))
+                .on_press_with(rune::Mods::CTRL, move |s: &mut State| {
+                    s.toggle_entry(which, &toggle_path);
                 });
             list = list.child(row_el);
         }
@@ -1739,30 +2377,24 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .child(list)
+            .scroll_bar_styled(list_scrollbar_style(t))
     };
 
     // Footer: object count on the left, file operations on the right. The
     // remote pane cannot mutate anything until a device is chosen.
     let can_mutate = which == Panel::Local || s.selected_device.is_some();
-    let has_selection = pane.selected_entry(s.show_hidden).is_some();
+    let selected_count = pane.selected_entries(s.show_hidden).len();
+    let has_selection = selected_count > 0;
     let object_count = if s.show_hidden {
         pane.total
     } else {
         visible_count as u64
     };
-    let mkdir = compact_button(
-        if which == Panel::Local { "local-mkdir" } else { "remote-mkdir" },
-        "＋ Папка",
-        false,
-        can_mutate,
-        t,
-    )
-    .on_press(move |s: &mut State| s.open_mkdir(side));
     let rename = compact_button(
         if which == Panel::Local { "local-rename" } else { "remote-rename" },
         "Переименовать",
         false,
-        can_mutate && has_selection,
+        can_mutate && selected_count == 1,
         t,
     )
     .on_press(move |s: &mut State| s.open_rename(side));
@@ -1791,7 +2423,6 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
             ),
         )
         .child(spacer().shrink())
-        .child(mkdir)
         .child(rename)
         .child(delete);
 
@@ -1804,18 +2435,33 @@ fn pane_list(s: &State, which: Panel, pane: &Pane, t: Theme) -> El {
         .child(footer)
 }
 
+/// Always-visible vertical scroll bar inside the file lists: a narrow rounded
+/// thumb over the list's right padding, so rows keep their full width. Unlike
+/// the overlay presets, the track is draggable and click-pages the list.
+fn list_scrollbar_style(t: AppTheme) -> ScrollBarStyle {
+    ScrollBarStyle::neutral(true)
+        .always_visible()
+        .thumb(t.text_secondary.alpha(0.55))
+        .thumb_hover(t.accent.alpha(0.85))
+        .thumb_press(t.accent)
+        .width(6.0)
+        .hover_width(8.0)
+        .track_inset(4.0)
+        .min_thumb(32.0)
+}
+
 /// A small borderless text button for secondary pane actions.
 fn compact_button(
     key: &'static str,
     label: &'static str,
     danger: bool,
     enabled: bool,
-    t: Theme,
+    t: AppTheme,
 ) -> El {
     let ink = if !enabled {
         t.text_secondary.alpha(0.5)
     } else if danger {
-        DANGER
+        t.danger
     } else {
         t.text
     };
@@ -1841,7 +2487,7 @@ fn compact_button(
 }
 
 /// The "[..]" row at the top of a listing (parent folder, like Total Commander).
-fn parent_row(which: Panel, t: Theme) -> El {
+fn parent_row(which: Panel, selected: bool, t: AppTheme) -> El {
     row()
         .key(if which == Panel::Local { "l-parent" } else { "r-parent" })
         .role("button")
@@ -1857,6 +2503,7 @@ fn parent_row(which: Panel, t: Theme) -> El {
         .px(10.0)
         .gap(8.0)
         .center_y()
+        .fill(if selected { t.selection } else { Color::TRANSPARENT })
         .hover_fill(t.hover)
         .press_fill(t.press)
         .child(icon_arrow_up(t.text_secondary))
@@ -1870,13 +2517,13 @@ fn parent_row(which: Panel, t: Theme) -> El {
         )
 }
 
-fn file_row(entry: &FileEntry, selected: bool, now_ms: u64, t: Theme, which: Panel) -> El {
+fn file_row(entry: &FileEntry, selected: bool, now_ms: u64, t: AppTheme, which: Panel) -> El {
     let kind_icon = match entry.kind {
-        EntryKind::Directory => icon_folder(if selected { ACCENT } else { t.text_secondary }),
+        EntryKind::Directory => icon_folder(if selected { t.accent } else { t.text_secondary }),
         EntryKind::Symlink => icon_link(t.text_secondary),
         EntryKind::File => icon_file(t.text_secondary),
     };
-    let fill = if selected { ACCENT.alpha(0.16) } else { Color::TRANSPARENT };
+    let fill = if selected { t.selection } else { Color::TRANSPARENT };
     let name_color = if entry.hidden { t.text_secondary } else { t.text };
     let size = format_size(entry.size, entry.kind);
     let age = format_age(entry.modified, now_ms);
@@ -1923,66 +2570,48 @@ fn file_row(entry: &FileEntry, selected: bool, now_ms: u64, t: Theme, which: Pan
         )
 }
 
-/// The two big copy buttons between the panes (desktop), plus a hint of what
-/// they would move right now.
-fn transfer_column(s: &State, t: Theme) -> El {
-    let has_device = s.selected_device.is_some();
+/// Bottom bar with the Total Commander style Copy (F5) action: the selection
+/// from the active pane is copied into the other one.
+fn copy_bar(s: &State, t: AppTheme) -> El {
+    let has_device = s.selected_device().is_some();
     // Files and folders both copy: a folder goes recursively.
-    let up_ready = has_device && s.local.selected_entry(s.show_hidden).is_some();
-    let down_ready = has_device && s.remote.selected_entry(s.show_hidden).is_some();
+    let has_selection = match s.active_side {
+        OpSide::Local => !s.local.selected_entries(s.show_hidden).is_empty(),
+        OpSide::Remote => !s.remote.selected_entries(s.show_hidden).is_empty(),
+    };
+    let enabled = has_device && has_selection;
 
-    let up = copy_button(
-        "upload",
-        "→",
-        "Отправить выбранное на устройство",
-        up_ready,
-        t,
-        |s: &mut State| s.upload_selected(),
-    );
-    let down = copy_button(
-        "download",
-        "←",
-        "Скачать выбранное в локальную папку",
-        down_ready,
-        t,
-        |s: &mut State| s.download_selected(),
-    );
+    let copy = copy_button(enabled, t, |s: &mut State| s.copy_active());
 
-    col()
-        .key("transfer-col")
-        .w(56.0)
-        .h_full()
-        .center()
-        .gap(10.0)
-        .child(up)
-        .child(down)
+    row()
+        .key("copy-bar")
+        .w_full()
+        .h(40.0)
+        .justify_center()
+        .center_y()
+        .child(copy)
 }
 
-fn copy_button(
-    key: &'static str,
-    glyph: &'static str,
-    label: &'static str,
-    enabled: bool,
-    t: Theme,
-    action: fn(&mut State),
-) -> El {
+fn copy_button(enabled: bool, t: AppTheme, action: fn(&mut State)) -> El {
+    let label = "Copy (F5)";
     let base = el()
-        .key(key)
+        .key("copy")
         .role("button")
         .label(label)
-        .help(label)
+        .help("Копировать выбранное в другую панель (F5)")
         .focusable(true)
         .press_on_return()
         .cursor(Cursor::Pointer)
-        .size(42.0, 42.0)
+        .h(32.0)
+        .px(18.0)
         .center()
         .radius(radius::MD)
-        .fill(if enabled { ACCENT } else { t.control_off })
-        .hover_fill(if enabled { ACCENT.brightness(1.08) } else { t.control_off })
-        .press_fill(if enabled { ACCENT.brightness(0.92) } else { t.control_off })
+        .fill(if enabled { t.accent } else { t.control_off })
+        .hover_fill(if enabled { t.accent.brightness(1.08) } else { t.control_off })
+        .press_fill(if enabled { t.accent.brightness(0.92) } else { t.control_off })
         .child(
-            text(glyph)
-                .font(type_::TITLE)
+            text(label)
+                .font(type_::LABEL)
                 .color(if enabled { Color::WHITE } else { t.text_secondary }),
         );
     if enabled {
@@ -1992,14 +2621,26 @@ fn copy_button(
     }
 }
 
-/// Recent transfers as a compact bottom strip (desktop) or a small list.
-fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
-    let active: Vec<&Transfer> = s
+/// Human-readable copy speed, e.g. `8.4 МБ/с`.
+fn format_speed(bytes_per_sec: f64) -> String {
+    if !bytes_per_sec.is_finite() || bytes_per_sec < 1.0 {
+        return String::new();
+    }
+    format!(
+        "{}/с",
+        format_size(bytes_per_sec.round() as u64, EntryKind::File)
+    )
+}
+
+/// Current (active and queued) transfers only: finished ones disappear as
+/// soon as they settle instead of leaving a history strip behind.
+fn transfers_view(s: &State, t: AppTheme, wide: bool) -> El {
+    let live: Vec<&Transfer> = s
         .transfers
         .iter()
-        .filter(|tr| tr.status == TransferStatus::Active)
+        .filter(|tr| tr.status.is_live())
         .collect();
-    if active.is_empty() && s.transfers.is_empty() {
+    if live.is_empty() {
         return col().key("transfers-empty");
     }
 
@@ -2008,20 +2649,17 @@ fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
         .w_full()
         .min_h(34.0)
         .px(12.0)
+        .py(5.0)
         .gap(10.0)
         .center_y()
+        .flex_wrap()
         .radius(radius::MD)
         .fill(t.card)
         .border(1.0, t.card_border)
         .child(text("Передачи").font(type_::SECTION).color(t.text_secondary));
 
-    let shown: Vec<&Transfer> = if wide {
-        s.transfers.iter().take(4).collect()
-    } else {
-        s.transfers.iter().take(2).collect()
-    };
-
-    for tr in shown {
+    let limit = if wide { 4 } else { 2 };
+    for tr in live.into_iter().take(limit) {
         let arrow = match tr.direction {
             Direction::Download => "←",
             Direction::Upload => "→",
@@ -2035,32 +2673,32 @@ fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
                 } else {
                     String::new()
                 };
-                (ACCENT, pct)
+                let speed = format_speed(tr.speed_bps);
+                let status = match (pct.is_empty(), speed.is_empty()) {
+                    (false, false) => format!("{pct} · {speed}"),
+                    (false, true) => pct,
+                    (true, false) => speed,
+                    (true, true) => String::new(),
+                };
+                (t.accent, status)
             }
-            TransferStatus::Done => (OK, "готово".into()),
-            TransferStatus::Failed(_) => (DANGER, "ошибка".into()),
-            TransferStatus::Cancelled => (t.text_secondary, "отменено".into()),
-        };
-        let bar_color = if tr.status == TransferStatus::Cancelled {
-            t.text_secondary
-        } else {
-            status_color
+            _ => continue,
         };
         let bar_width = if tr.total > 0 {
-            (tr.done as f32 / tr.total as f32).clamp(0.0, 1.0) * 110.0
-        } else if tr.status == TransferStatus::Done {
-            110.0
+            (tr.done as f32 / tr.total as f32).clamp(0.0, 1.0) * 80.0
         } else {
             0.0
         };
         let track = el()
-            .w(110.0)
+            .w(80.0)
             .h(4.0)
             .radius(2.0)
             .fill(t.control_off)
-            .child(el().w(bar_width).h(4.0).radius(2.0).fill(bar_color));
+            .child(el().w(bar_width).h(4.0).radius(2.0).fill(status_color));
 
-        let mut item = row()
+        // "×" cancels a queued or running transfer.
+        let id = tr.id.clone();
+        let item = row()
             .key(format!("transfer-{}", tr.id))
             .gap(6.0)
             .center_y()
@@ -2068,17 +2706,14 @@ fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
             .child(text(arrow).font(type_::LABEL).color(t.text_secondary))
             .child(
                 text(name.clone())
+                    .key(format!("transfer-name-{}", tr.id))
                     .font(type_::LABEL)
                     .color(t.text)
-                    .truncate()
-                    .max_w(160.0),
+                    .truncate(),
             )
             .child(track)
-            .child(text(status_text).font(type_::MONO_CAPTION).color(status_color));
-        if tr.status.is_live() {
-            // "×" cancels a queued or running transfer.
-            let id = tr.id.clone();
-            item = item.child(
+            .child(text(status_text).font(type_::MONO_CAPTION).color(status_color))
+            .child(
                 el()
                     .key(format!("cancel-{}", tr.id))
                     .role("button")
@@ -2099,31 +2734,6 @@ fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
                             .color(t.text_secondary),
                     ),
             );
-        }
-        if matches!(tr.status, TransferStatus::Failed(_) | TransferStatus::Cancelled)
-            && tr.retry.is_some()
-        {
-            // "↻" starts the transfer again; the core resumes from the part
-            // left by the previous attempt, if there is one.
-            let id = tr.id.clone();
-            item = item.child(
-                el()
-                    .key(format!("retry-{}", tr.id))
-                    .role("button")
-                    .label(format!("Повторить передачу {name}"))
-                    .help("Повторить (докачать)")
-                    .focusable(true)
-                    .press_on_return()
-                    .cursor(Cursor::Pointer)
-                    .size(22.0, 22.0)
-                    .center()
-                    .radius(radius::SM)
-                    .hover_fill(t.hover)
-                    .press_fill(t.press)
-                    .on_press(move |s: &mut State| s.retry_transfer(&id))
-                    .child(icon_retry(t.text_secondary)),
-            );
-        }
         bar = bar.child(item);
     }
     bar
@@ -2131,8 +2741,8 @@ fn transfers_view(s: &State, t: Theme, wide: bool) -> El {
 
 // ----- narrow (portrait / phone) layout ------------------------------------
 
-fn narrow_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
-    let devices = devices_strip(s, cx, t);
+fn narrow_body(s: &State, cx: &mut Cx<State>, t: AppTheme, dark: bool) -> El {
+    let devices = devices_strip(s, cx, t, dark);
     let tabs = row()
         .w_full()
         .h(40.0)
@@ -2146,23 +2756,7 @@ fn narrow_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
         .child(tab_button("tab-remote", "Удалённое", s.mobile_tab == MobileTab::Remote, t, |s: &mut State| {
             s.mobile_tab = MobileTab::Remote;
             s.active_side = OpSide::Remote;
-        }))
-        .child(spacer().shrink())
-        .child(copy_button(
-            "narrow-copy",
-            if s.mobile_tab == MobileTab::Local { "→" } else { "←" },
-            "Копировать выбранное",
-            s.selected_device().is_some()
-                && match s.mobile_tab {
-                    MobileTab::Local => s.local.selected_entry(s.show_hidden).is_some(),
-                    MobileTab::Remote => s.remote.selected_entry(s.show_hidden).is_some(),
-                },
-            t,
-            |s: &mut State| match s.mobile_tab {
-                MobileTab::Local => s.upload_selected(),
-                MobileTab::Remote => s.download_selected(),
-            },
-        ));
+        }));
 
     let pane = match s.mobile_tab {
         MobileTab::Local => pane_view(s, Panel::Local, t, false),
@@ -2181,13 +2775,14 @@ fn narrow_body(s: &State, cx: &mut Cx<State>, t: Theme) -> El {
         .child(tabs)
         .child(pane)
         .child(transfers_view(s, t, false))
+        .child(copy_bar(s, t))
 }
 
 fn tab_button(
     key: &'static str,
     label: &'static str,
     active: bool,
-    t: Theme,
+    t: AppTheme,
     action: fn(&mut State),
 ) -> El {
     el()
@@ -2202,15 +2797,15 @@ fn tab_button(
         .px(14.0)
         .center()
         .radius(radius::MD)
-        .fill(if active { ACCENT.alpha(0.18) } else { Color::TRANSPARENT })
-        .border(1.0, if active { ACCENT.alpha(0.6) } else { Color::TRANSPARENT })
+        .fill(if active { t.accent.alpha(0.18) } else { Color::TRANSPARENT })
+        .border(1.0, if active { t.accent.alpha(0.6) } else { Color::TRANSPARENT })
         .child(text(label).font(type_::LABEL).color(if active { t.text } else { t.text_secondary }))
         .on_press(action)
 }
 
 // ----- settings modal ------------------------------------------------------
 
-fn settings_modal(s: &State, t: Theme) -> El {
+fn settings_modal(s: &State, t: AppTheme, view_height: f32) -> El {
     let alias_field = text_input(&s.alias_edit, type_::BODY)
         .key("settings-alias")
         .label("Имя устройства")
@@ -2221,16 +2816,91 @@ fn settings_modal(s: &State, t: Theme) -> El {
         .radius(radius::SM)
         .fill(t.bg)
         .border(1.0, t.card_border)
-        .focus_border(ACCENT)
+        .focus_border(t.accent)
         .on_edit(|s: &mut State| &mut s.alias_edit)
         .on_submit(|s: &mut State, _| save_alias(s));
 
-    let root_text = s
-        .status
-        .as_ref()
-        .map(|st| st.root.clone())
-        .unwrap_or_else(|| "…".into());
-    let writable = s.status.as_ref().is_some_and(|st| st.writable);
+    let mut theme_row = row().w_full().gap(6.0).flex_wrap();
+    for (theme, key, label) in [
+        (ThemePreference::System, "settings-theme-system", "Системная"),
+        (ThemePreference::Light, "settings-theme-light", "Светлая"),
+        (ThemePreference::Dark, "settings-theme-dark", "Тёмная"),
+    ] {
+        let selected = s.theme == theme;
+        theme_row = theme_row.child(choice_chip(key, label, selected, t, move |s, tx| {
+            choose_theme(s, tx, theme)
+        }));
+    }
+
+    let mut scale_row = row().w_full().gap(6.0).flex_wrap();
+    for &(key, scale) in SCALE_CHOICES {
+        let selected = (s.ui_scale - scale).abs() < 0.001;
+        let label = format!("{}%", (scale * 100.0).round() as u32);
+        scale_row = scale_row.child(choice_chip(key, label, selected, t, move |s, _| {
+            choose_scale(s, scale)
+        }));
+    }
+
+    let content = col()
+        .w_full()
+        .gap(12.0)
+        .child(text("Имя устройства").font(type_::LABEL).color(t.text_secondary))
+        .child(alias_field)
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(button("settings-save-alias", "Сохранить имя", true, t).on_press(save_alias)),
+        )
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(text("Интерфейс").font(type_::LABEL).color(t.text_secondary))
+        .child(text("Тема").font(type_::LABEL).color(t.text_secondary))
+        .child(theme_row)
+        .child(text("Масштаб интерфейса").font(type_::LABEL).color(t.text_secondary))
+        .child(scale_row)
+        .child(el().w_full().h(1.0).fill(t.separator))
+        .child(text("Система").font(type_::LABEL).color(t.text_secondary))
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Запускать вместе с системой")
+                                .font(type_::BODY)
+                                .color(t.text),
+                        )
+                        .child(
+                            text("При входе в систему FiLink запустится свёрнутым в трей.")
+                                .font(type_::LABEL)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(toggle_switch(
+                    "settings-autostart",
+                    "Запускать вместе с системой",
+                    s.autostart,
+                    t,
+                    toggle_autostart,
+                )),
+        )
+        .child(
+            text("Закрытие окна сворачивает FiLink в трей; для полного выхода используйте меню значка в трее.")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+
+    // The content scrolls inside a bounded body so the dialog still fits on
+    // small screens and at 150 % interface scale.
+    let dialog_margin = 24.0;
+    let max_dialog_h = (view_height - dialog_margin).max(200.0);
+    let body_max_h = (max_dialog_h - 40.0 - 17.0 - 30.0 - 24.0).max(120.0);
 
     let dialog = col()
         .key("settings-dialog")
@@ -2238,6 +2908,7 @@ fn settings_modal(s: &State, t: Theme) -> El {
         .label("Настройки")
         .w(440.0)
         .max_w_full()
+        .max_h(max_dialog_h)
         .padding(20.0)
         .gap(12.0)
         .radius(radius::LG)
@@ -2253,56 +2924,14 @@ fn settings_modal(s: &State, t: Theme) -> El {
                 .font(type_::TITLE)
                 .color(t.text),
         )
-        .child(text("Имя устройства").font(type_::LABEL).color(t.text_secondary))
-        .child(alias_field)
         .child(
-            row()
+            col()
+                .key("settings-body")
                 .w_full()
-                .justify_end()
-                .child(button("settings-save-alias", "Сохранить имя", true, t).on_press(save_alias)),
-        )
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(text("Открытая папка").font(type_::LABEL).color(t.text_secondary))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .child(
-                            text(root_text)
-                                .font(type_::MONO_CAPTION)
-                                .color(t.text)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    button("settings-pick-folder", "Выбрать папку…", false, t).on_press(pick_share_folder),
-                ),
-        )
-        .child(el().w_full().h(1.0).fill(t.separator))
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .gap(2.0)
-                        .child(text("Разрешить запись другим").font(type_::LABEL).color(t.text))
-                        .child(
-                            text("Устройства в сети смогут загружать, переименовывать и удалять файлы в открытой папке")
-                                .font(type_::LABEL)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                )
-                .child(toggle_switch("settings-writable", "Разрешить запись другим", writable, t, toggle_writes)),
+                .min_h(0.0)
+                .max_h(body_max_h)
+                .scroll(ScrollSpec::default())
+                .child(content),
         )
         .child(
             row()
@@ -2322,12 +2951,193 @@ fn settings_modal(s: &State, t: Theme) -> El {
         .child(dialog)
 }
 
+// ----- shared directories modal -------------------------------------------
+
+fn shares_modal(s: &State, t: AppTheme, view_height: f32) -> El {
+    let mut shares_list = col().key("shares-list").w_full().gap(6.0);
+    if s.shares.is_empty() {
+        shares_list = shares_list.child(
+            text("Каталоги ещё не добавлены")
+                .font(type_::LABEL)
+                .color(t.text_secondary),
+        );
+    }
+    for (index, share) in s.shares.iter().enumerate() {
+        shares_list = shares_list.child(share_row(index, share, t));
+    }
+
+    let dialog_margin = 24.0;
+    let max_dialog_h = (view_height - dialog_margin).max(200.0);
+    let body_max_h = (max_dialog_h - 150.0).max(120.0);
+
+    let dialog = col()
+        .key("shares-dialog")
+        .role("dialog")
+        .label("Доступ к каталогам ПК")
+        .w(480.0)
+        .max_w_full()
+        .max_h(max_dialog_h)
+        .padding(20.0)
+        .gap(12.0)
+        .radius(radius::LG)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(12.0, 28.0, t.shadow)
+        .modal_tx(true, |s: &mut State, _| s.shares_open = false)
+        .on_escape(|s: &mut State, _| s.shares_open = false)
+        .child(
+            text("Доступ к каталогам ПК")
+                .role("heading")
+                .level(2)
+                .font(type_::TITLE)
+                .color(t.text),
+        )
+        .child(
+            text("Другие устройства видят только эти каталоги. Нажмите на каталог на главной странице, чтобы открыть его в локальной панели.")
+                .font(type_::LABEL)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            col()
+                .key("shares-body")
+                .w_full()
+                .min_h(0.0)
+                .max_h(body_max_h)
+                .scroll(ScrollSpec::default())
+                .child(shares_list),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    button("shares-pick-folder", "Добавить каталог…", false, t)
+                        .on_press(pick_add_share_folder),
+                )
+                .child(
+                    button("shares-close", "Закрыть", false, t)
+                        .on_press(|s: &mut State| s.shares_open = false),
+                ),
+        );
+
+    el().key("shares-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+        .child(dialog)
+}
+
+/// One shared directory in the shared-directories dialog: its path, access
+/// mode switch and a remove button.
+fn share_row(index: usize, share: &SharedFolder, t: AppTheme) -> El {
+    let writable = share.access.is_writable();
+    let mode_label = if writable { "Чтение и запись" } else { "Чтение" };
+    let access_chip = el()
+        .key(format!("share-{index}-access"))
+        .role("button")
+        .label(format!("{}: {mode_label}", share.path.display()))
+        .checked(writable)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(26.0)
+        .px(9.0)
+        .center()
+        .radius(radius::MD)
+        .fill(if writable { t.accent.alpha(0.18) } else { Color::TRANSPARENT })
+        .border(1.0, if writable { t.accent.alpha(0.6) } else { t.card_border })
+        .hover_fill(t.hover)
+        .press_fill(t.press)
+        .on_press(move |s: &mut State| toggle_share_access(s, index))
+        .child(
+            text(mode_label)
+                .font(type_::LABEL)
+                .color(if writable { t.text } else { t.text_secondary }),
+        );
+
+    let remove = el()
+        .key(format!("share-{index}-remove"))
+        .role("button")
+        .label(format!("Убрать {}", share.path.display()))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(26.0)
+        .px(9.0)
+        .center()
+        .radius(radius::MD)
+        .hover_fill(t.hover)
+        .press_fill(t.press)
+        .on_press(move |s: &mut State| remove_share(s, index))
+        .child(
+            text("Убрать")
+                .font(type_::LABEL)
+                .color(t.danger),
+        );
+
+    row()
+        .key(format!("share-{index}"))
+        .w_full()
+        .gap(6.0)
+        .padding(6.0)
+        .center_y()
+        .radius(radius::MD)
+        .fill(t.bg)
+        .border(1.0, t.card_border)
+        .child(
+            text(share.path.display().to_string())
+                .font(type_::MONO_CAPTION)
+                .color(t.text)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(access_chip)
+        .child(remove)
+}
+
+/// Small toggle-style chip used for theme and interface scale choices.
+fn choice_chip(
+    key: &'static str,
+    label: impl Into<String>,
+    selected: bool,
+    t: AppTheme,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let label = label.into();
+    el()
+        .key(key)
+        .role("button")
+        .label(label.clone())
+        .checked(selected)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .h(28.0)
+        .px(10.0)
+        .center()
+        .radius(radius::MD)
+        .fill(if selected { t.accent.alpha(0.18) } else { Color::TRANSPARENT })
+        .border(1.0, if selected { t.accent.alpha(0.6) } else { t.card_border })
+        .hover_fill(t.hover)
+        .press_fill(t.press)
+        .on_press(action)
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(if selected { t.text } else { t.text_secondary }),
+        )
+}
+
 /// Pill switch in the style of the Rune "hello" example.
 fn toggle_switch(
     key: &'static str,
     label: &'static str,
     on: bool,
-    t: Theme,
+    t: AppTheme,
     action: fn(&mut State),
 ) -> El {
     let knob = el()
@@ -2345,22 +3155,17 @@ fn toggle_switch(
         .cursor(Cursor::Pointer)
         .size(36.0, 22.0)
         .radius(11.0)
-        .fill(if on { ACCENT } else { t.control_off })
+        .fill(if on { t.accent } else { t.control_off })
         .on_press(action)
         .child(knob)
 }
 
-// ----- name prompt ("новая папка" / "переименовать") ------------------------
+// ----- rename prompt --------------------------------------------------------
 
-fn prompt_modal(prompt: &Prompt, s: &State, t: Theme) -> El {
-    let (title, ok_label) = match prompt.kind {
-        PromptKind::MkDir => ("Новая папка", "Создать"),
-        PromptKind::Rename => ("Переименовать", "Переименовать"),
-    };
-    let where_text = match prompt.kind {
-        PromptKind::MkDir => format!("в папке {}", prompt.path),
-        PromptKind::Rename => prompt.path.clone(),
-    };
+fn prompt_modal(prompt: &Prompt, s: &State, t: AppTheme) -> El {
+    let title = "Переименовать";
+    let ok_label = "Переименовать";
+    let where_text = prompt.path.clone();
     let input = text_input(&s.prompt_edit, type_::BODY)
         .key("prompt-input")
         .label("Имя")
@@ -2372,7 +3177,7 @@ fn prompt_modal(prompt: &Prompt, s: &State, t: Theme) -> El {
         .radius(radius::SM)
         .fill(t.bg)
         .border(1.0, t.card_border)
-        .focus_border(ACCENT)
+        .focus_border(t.accent)
         .on_edit(|s: &mut State| &mut s.prompt_edit)
         .on_submit(|s: &mut State, _| s.submit_prompt());
 
@@ -2429,12 +3234,19 @@ fn prompt_modal(prompt: &Prompt, s: &State, t: Theme) -> El {
 
 // ----- delete confirmation ---------------------------------------------------
 
-fn delete_modal(confirm: &DeleteConfirm, t: Theme) -> El {
-    let is_dir = confirm.entry.kind == EntryKind::Directory;
-    let detail = if is_dir {
-        "Папка будет удалена, если она пуста."
+fn delete_modal(confirm: &DeleteConfirm, t: AppTheme) -> El {
+    let many = confirm.entries.len() != 1;
+    let target = if many {
+        format!("Выбрано объектов: {}", confirm.entries.len())
     } else {
-        "Файл будет удалён без корзины."
+        format!("«{}»", confirm.entries[0].name)
+    };
+    let detail = if many {
+        "Файлы и пустые папки будут удалены без корзины.".to_string()
+    } else if confirm.entries[0].kind == EntryKind::Directory {
+        "Папка будет удалена, если она пуста.".to_string()
+    } else {
+        "Файл будет удалён без корзины.".to_string()
     };
     let delete_btn = el()
         .key("delete-ok")
@@ -2447,9 +3259,9 @@ fn delete_modal(confirm: &DeleteConfirm, t: Theme) -> El {
         .px(12.0)
         .center()
         .radius(radius::MD)
-        .fill(DANGER)
-        .hover_fill(DANGER.brightness(1.08))
-        .press_fill(DANGER.brightness(0.92))
+        .fill(t.danger)
+        .hover_fill(t.danger.brightness(1.08))
+        .press_fill(t.danger.brightness(0.92))
         .on_press(|s: &mut State| s.confirm_delete_now())
         .child(text("Удалить").font(type_::LABEL).color(Color::WHITE));
 
@@ -2475,7 +3287,7 @@ fn delete_modal(confirm: &DeleteConfirm, t: Theme) -> El {
                 .color(t.text),
         )
         .child(
-            text(format!("«{}»", confirm.entry.name))
+            text(target)
                 .font(type_::BODY)
                 .color(t.text)
                 .wrap(),
@@ -2501,6 +3313,100 @@ fn delete_modal(confirm: &DeleteConfirm, t: Theme) -> El {
         .child(dialog)
 }
 
+fn native_color_scheme(theme: ThemePreference) -> ColorScheme {
+    match theme {
+        ThemePreference::System => ColorScheme::System,
+        ThemePreference::Light => ColorScheme::Light,
+        ThemePreference::Dark => ColorScheme::Dark,
+    }
+}
+
+/// Switch the UI theme immediately and persist the preference.
+fn choose_theme(s: &mut State, tx: &mut Tx, theme: ThemePreference) {
+    if s.theme == theme {
+        return;
+    }
+    s.theme = theme;
+    s.native_scheme = Some(theme);
+    tx.set_color_scheme(native_color_scheme(theme));
+    s.send(Command::SetUiPrefs { theme, ui_scale: s.ui_scale });
+}
+
+/// Switch the interface scale immediately and persist the preference.
+fn choose_scale(s: &mut State, scale: f32) {
+    let scale = clamp_ui_scale(scale);
+    if (s.ui_scale - scale).abs() < 0.001 {
+        return;
+    }
+    s.ui_scale = scale;
+    s.send(Command::SetUiPrefs { theme: s.theme, ui_scale: scale });
+}
+
+/// Login item options: launch FiLink with `--hidden`, so system startup only
+/// places the icon in the tray.
+fn autostart_options() -> LoginItemOptions {
+    LoginItemOptions::new()
+        .app_id(AUTOSTART_APP_ID)
+        .display_name(AUTOSTART_APP_ID)
+        .arg(HIDDEN_FLAG)
+}
+
+/// Toggle "Запускать вместе с системой". The registry/login-item call runs on
+/// a background thread; its result is applied back on the UI thread.
+fn toggle_autostart(s: &mut State) {
+    if s.autostart_busy {
+        return;
+    }
+    let enable = !s.autostart;
+    if let Some(handle) = s.handle.clone() {
+        s.autostart_busy = true;
+        std::thread::spawn(move || {
+            let result = rune::login_item::set_enabled_with(enable, &autostart_options());
+            handle.update(move |s, _| apply_autostart_result(s, enable, result));
+        });
+    } else {
+        // Headless scenes and UI tests have no AppHandle and must not touch
+        // the host registry or autostart directory.
+        let status = if enable {
+            LoginItemStatus::Enabled
+        } else {
+            LoginItemStatus::Disabled
+        };
+        apply_autostart_result(s, enable, Ok(status));
+    }
+}
+
+fn apply_autostart_result(
+    s: &mut State,
+    requested: bool,
+    result: Result<LoginItemStatus, LoginItemError>,
+) {
+    s.autostart_busy = false;
+    match result {
+        Ok(status) => {
+            s.autostart = status.is_enabled();
+            if status == LoginItemStatus::RequiresApproval {
+                s.toast(
+                    "Автозапуск отключён в параметрах автозагрузки Windows — включите FiLink там",
+                    true,
+                );
+            } else if requested == s.autostart {
+                s.toast(
+                    if s.autostart {
+                        "Автозапуск включён"
+                    } else {
+                        "Автозапуск выключен"
+                    },
+                    false,
+                );
+            } else if requested {
+                s.toast("Не удалось включить автозапуск", true);
+            }
+        }
+        Err(err) => s.toast(format!("Не удалось изменить автозапуск: {err}"), true),
+    }
+}
+
 fn save_alias(s: &mut State) {
     let alias = s.alias_edit.text.trim().to_string();
     if alias.is_empty() {
@@ -2511,40 +3417,80 @@ fn save_alias(s: &mut State) {
     s.toast("Имя сохранено", false);
 }
 
-/// Native folder picker for the shared folder; the answer arrives on a later
-/// frame and reconfigures the core through `SetShare`.
-fn pick_share_folder(s: &mut State, tx: &mut Tx) {
-    let current = s.status.as_ref().map(|st| st.root.clone());
+/// Apply a new share list optimistically and hand it to the core.
+fn apply_shares(s: &mut State, shares: Vec<SharedFolder>) {
+    s.shares = shares.clone();
+    if let Some(status) = &mut s.status {
+        status.shares = shares.clone();
+    }
+    s.send(Command::SetShares { shares });
+}
+
+/// Native folder picker for adding a shared directory; the answer arrives on
+/// a later frame and reconfigures the core through `SetShares`.
+fn pick_add_share_folder(s: &mut State, tx: &mut Tx) {
+    let start = s
+        .shares
+        .first()
+        .map(|share| share.path.clone());
     let options = FileDialogOptions {
-        title: "Открытая папка".into(),
-        directory: current.map(std::path::PathBuf::from),
-        confirm_label: Some("Выбрать".into()),
+        title: "Добавить каталог".into(),
+        directory: start,
+        confirm_label: Some("Открыть".into()),
         ..Default::default()
     };
     tx.open_folder(options, |s: &mut State, result, _tx| match result {
-        Ok(Some(path)) => {
-            let allow_writes = s.status.as_ref().is_some_and(|st| st.writable);
-            s.send(Command::SetShare { root: path, allow_writes });
-            s.toast("Открытая папка изменена", false);
-        }
+        Ok(Some(path)) => add_share(s, path),
         Ok(None) => {}
         Err(err) => s.toast(format!("Не удалось открыть выбор папки: {err}"), true),
     });
 }
 
-fn toggle_writes(s: &mut State) {
-    let Some(status) = &s.status else { return };
-    let root = std::path::PathBuf::from(&status.root);
-    let allow_writes = !status.writable;
-    s.send(Command::SetShare { root, allow_writes });
+fn add_share(s: &mut State, path: std::path::PathBuf) {
+    if s.shares.iter().any(|share| share.path == path) {
+        s.toast("Этот каталог уже открыт", true);
+        return;
+    }
+    let mut shares = s.shares.clone();
+    shares.push(SharedFolder::new(path, ShareAccess::ReadWrite));
+    apply_shares(s, shares);
+    s.toast("Каталог добавлен (чтение и запись)", false);
+}
+
+fn toggle_share_access(s: &mut State, index: usize) {
+    let Some(share) = s.shares.get(index).cloned() else {
+        return;
+    };
+    let access = if share.access.is_writable() {
+        ShareAccess::ReadOnly
+    } else {
+        ShareAccess::ReadWrite
+    };
+    let mut shares = s.shares.clone();
+    shares[index].access = access;
+    apply_shares(s, shares);
     s.toast(
-        if allow_writes {
-            "Запись для других включена"
+        if access.is_writable() {
+            "Каталог доступен для чтения и записи"
         } else {
-            "Запись для других выключена"
+            "Каталог доступен только для чтения"
         },
         false,
     );
+}
+
+fn remove_share(s: &mut State, index: usize) {
+    if s.shares.len() <= 1 {
+        s.toast("Должен остаться хотя бы один открытый каталог", true);
+        return;
+    }
+    if index >= s.shares.len() {
+        return;
+    }
+    let mut shares = s.shares.clone();
+    shares.remove(index);
+    apply_shares(s, shares);
+    s.toast("Каталог закрыт для других устройств", false);
 }
 
 /// Open the settings dialog, seeding the alias field with the current name.
@@ -2555,14 +3501,25 @@ fn open_settings(s: &mut State) {
         .map(|st| st.alias.clone())
         .unwrap_or_default();
     s.alias_edit.replace_text(alias);
+    s.shares_open = false;
     s.settings_open = true;
+}
+
+/// Toggle the separate shared-directories dialog (closes settings if needed).
+fn toggle_shares_modal(s: &mut State) {
+    if s.shares_open {
+        s.shares_open = false;
+    } else {
+        s.settings_open = false;
+        s.shares_open = true;
+    }
 }
 
 // ----- toast ---------------------------------------------------------------
 
 /// Toast pinned to the bottom-right of the current container, out of flow.
-fn toast_view(toast: &Toast, t: Theme) -> El {
-    let accent = if toast.error { DANGER } else { ACCENT };
+fn toast_view(toast: &Toast, t: AppTheme) -> El {
+    let accent = if toast.error { t.danger } else { t.accent };
     el()
         .key("toast")
         .pin(None, None, Some(16.0), Some(16.0))
@@ -2576,15 +3533,15 @@ fn toast_view(toast: &Toast, t: Theme) -> El {
         .child(
             text(toast.text.clone())
                 .font(type_::LABEL)
-                .color(if toast.error { DANGER } else { t.text })
+                .color(if toast.error { t.danger } else { t.text })
                 .wrap(),
         )
 }
 
 // ----- primitives ----------------------------------------------------------
 
-fn button(key: &'static str, label: &'static str, primary: bool, t: Theme) -> El {
-    let fill = if primary { ACCENT } else { t.control_off };
+fn button(key: &'static str, label: &'static str, primary: bool, t: AppTheme) -> El {
+    let fill = if primary { t.accent } else { t.control_off };
     let ink = if primary { Color::WHITE } else { t.text };
     el()
         .key(key)
@@ -2598,8 +3555,8 @@ fn button(key: &'static str, label: &'static str, primary: bool, t: Theme) -> El
         .center()
         .radius(radius::MD)
         .fill(fill)
-        .hover_fill(if primary { ACCENT.brightness(1.08) } else { t.hover })
-        .press_fill(if primary { ACCENT.brightness(0.92) } else { t.press })
+        .hover_fill(if primary { t.accent.brightness(1.08) } else { t.hover })
+        .press_fill(if primary { t.accent.brightness(0.92) } else { t.press })
         .child(text(label).font(type_::LABEL).color(ink))
 }
 
@@ -2607,7 +3564,7 @@ fn icon_button(
     key: &'static str,
     icon: El,
     label: &'static str,
-    t: Theme,
+    t: AppTheme,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     el()
@@ -2632,7 +3589,7 @@ fn mini_icon_button(
     key: &'static str,
     icon: El,
     label: &'static str,
-    t: Theme,
+    t: AppTheme,
     action: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
     el()
@@ -2669,21 +3626,8 @@ fn icon_arrow_up(color: Color) -> El {
     stroke_icon("M8 13V3M4 7l4-4 4 4", 16.0, color)
 }
 
-fn icon_arrow_left(color: Color) -> El {
-    stroke_icon("M10 3L5 8l5 5", 16.0, color)
-}
-
-fn icon_arrow_right(color: Color) -> El {
-    stroke_icon("M6 3l5 5-5 5", 16.0, color)
-}
-
 fn icon_edit(color: Color) -> El {
     stroke_icon("M3 13l.8-3.2L10.6 3l2.4 2.4-6.8 6.8L3 13zM9.4 4.2l2.4 2.4", 14.0, color)
-}
-
-/// Circular arrow: retry / resume.
-fn icon_retry(color: Color) -> El {
-    stroke_icon("M13 8a5 5 0 1 1-1.46-3.54M13 3v2.5h-2.5", 14.0, color)
 }
 
 fn icon_folder(color: Color) -> El {
@@ -2715,11 +3659,20 @@ fn icon_link(color: Color) -> El {
 fn seed_demo(s: &mut State) {
     use filink_protocol::{Capabilities, DeviceInfo, DeviceType};
     s.demo = true;
+    s.shares = vec![
+        SharedFolder::new(
+            std::path::PathBuf::from("C:\\Users\\Paul\\Documents"),
+            ShareAccess::ReadWrite,
+        ),
+        SharedFolder::new(
+            std::path::PathBuf::from("C:\\Users\\Paul\\Pictures"),
+            ShareAccess::ReadOnly,
+        ),
+    ];
     s.status = Some(ServerStatus {
         running: true,
         port: 53317,
-        root: "C:\\Users\\Paul\\Documents".into(),
-        writable: true,
+        shares: s.shares.clone(),
         alias: "Legion-PC".into(),
         fingerprint: "ui".into(),
         version: env!("CARGO_PKG_VERSION").into(),
@@ -2781,6 +3734,8 @@ fn seed_demo(s: &mut State) {
             total: 52_000_000,
             status: TransferStatus::Active,
             retry: None,
+            speed_bps: 8_400_000.0,
+            sample_ms: 0,
         },
         Transfer {
             id: "t2".into(),
@@ -2790,6 +3745,8 @@ fn seed_demo(s: &mut State) {
             total: 0,
             status: TransferStatus::Queued,
             retry: None,
+            speed_bps: 0.0,
+            sample_ms: 0,
         },
         Transfer {
             id: "t3".into(),
@@ -2799,6 +3756,8 @@ fn seed_demo(s: &mut State) {
             total: 2_400_000,
             status: TransferStatus::Done,
             retry: None,
+            speed_bps: 0.0,
+            sample_ms: 0,
         },
         Transfer {
             id: "t4".into(),
@@ -2812,6 +3771,8 @@ fn seed_demo(s: &mut State) {
                 remote_path: "/письмо.txt".into(),
                 dest_dir: "/".into(),
             }),
+            speed_bps: 0.0,
+            sample_ms: 0,
         },
     ];
 }
@@ -2821,30 +3782,52 @@ fn scene_settings(s: &mut State) {
     open_settings(s);
 }
 
-fn scene_prompt(s: &mut State) {
+fn scene_shares(s: &mut State) {
     seed_demo(s);
-    s.prompt_edit.replace_text("Отчёты");
-    s.prompt = Some(Prompt {
-        kind: PromptKind::MkDir,
-        side: OpSide::Local,
-        path: "/".into(),
-    });
+    s.shares_open = true;
 }
 
 fn scene_delete(s: &mut State) {
     seed_demo(s);
     s.confirm_delete = Some(DeleteConfirm {
         side: OpSide::Remote,
-        entry: s.remote.entries[1].clone(),
+        entries: vec![s.remote.entries[1].clone()],
     });
+}
+
+fn scene_light(s: &mut State) {
+    seed_demo(s);
+    s.theme = ThemePreference::Light;
+}
+
+fn scene_dark(s: &mut State) {
+    seed_demo(s);
+    s.theme = ThemePreference::Dark;
+}
+
+fn scene_settings_light(s: &mut State) {
+    seed_demo(s);
+    s.theme = ThemePreference::Light;
+    open_settings(s);
+}
+
+fn scene_settings_scale(s: &mut State) {
+    seed_demo(s);
+    s.theme = ThemePreference::Dark;
+    s.ui_scale = 1.5;
+    open_settings(s);
 }
 
 /// Scene table for `--scene <name>` (headless screenshots).
 const SCENES: &[(&str, fn(&mut State))] = &[
     ("demo", seed_demo),
     ("settings", scene_settings),
-    ("prompt", scene_prompt),
+    ("shares", scene_shares),
     ("delete", scene_delete),
+    ("light", scene_light),
+    ("dark", scene_dark),
+    ("settings-light", scene_settings_light),
+    ("settings-scale", scene_settings_scale),
 ];
 
 fn spec() -> AppSpec<State> {
@@ -2855,6 +3838,132 @@ fn spec() -> AppSpec<State> {
         scenes: SCENES,
         ..AppSpec::new("FiLink", (1180.0, 760.0), init, view)
     }
+}
+
+// ---------------------------------------------------------------------------
+// System tray
+// ---------------------------------------------------------------------------
+
+fn tray_menu() -> Vec<TrayItem> {
+    vec![
+        TrayItem::Action {
+            id: TRAY_SHOW_ID.into(),
+            label: "Открыть FiLink".into(),
+            enabled: true,
+        },
+        TrayItem::Separator,
+        TrayItem::Action {
+            id: TRAY_QUIT_ID.into(),
+            label: "Выход".into(),
+            enabled: true,
+        },
+    ]
+}
+
+/// 32x32 RGBA tray icon: blue rounded square with two white exchange arrows.
+fn tray_icon() -> TrayIcon {
+    const SIZE: u32 = 32;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            if !rounded_rect_contains(px, py, 1.0, 1.0, 31.0, 31.0, 6.5) {
+                continue;
+            }
+            let xi = x as i32;
+            let yi = y as i32;
+            // Right-pointing arrow on top.
+            let right_bar = (7..=20).contains(&xi) && (yi - 11).abs() <= 2;
+            let right_head =
+                (20..=26).contains(&xi) && (yi - 11).abs() <= (26 - xi);
+            // Left-pointing arrow below.
+            let left_head = (6..=12).contains(&xi) && (yi - 21).abs() <= (xi - 6);
+            let left_bar = (12..=25).contains(&xi) && (yi - 21).abs() <= 2;
+            let color = if right_bar || right_head || left_bar || left_head {
+                [255, 255, 255, 255]
+            } else {
+                [0, 122, 204, 255] // #007acc
+            };
+            let idx = ((y * SIZE + x) * 4) as usize;
+            rgba[idx..idx + 4].copy_from_slice(&color);
+        }
+    }
+    TrayIcon::rgba(SIZE, SIZE, rgba)
+}
+
+fn rounded_rect_contains(
+    px: f32,
+    py: f32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+) -> bool {
+    let cx = px.clamp(x0 + radius, x1 - radius);
+    let cy = py.clamp(y0 + radius, y1 - radius);
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy <= radius * radius
+}
+
+/// Create the tray icon. Left click (or the menu item) opens the window, the
+/// menu's "Выход" performs the real quit. Returns `None` if no tray backend is
+/// available so the app keeps its normal close-quits behaviour.
+fn spawn_tray(handle: AppHandle<State>) -> Option<Tray> {
+    let spec = TraySpec::new("FiLink", "FiLink", tray_icon())
+        .tooltip("FiLink — обмен файлами по локальной сети")
+        .menu(tray_menu());
+    match Tray::new(spec, move |event| match event {
+        TrayEvent::Activate { .. } => handle.open(),
+        TrayEvent::Menu(id) => {
+            if id == TRAY_SHOW_ID {
+                handle.open();
+            } else if id == TRAY_QUIT_ID {
+                handle.quit();
+            }
+        }
+        _ => {}
+    }) {
+        Ok(tray) => Some(tray),
+        Err(err) => {
+            tracing::warn!(%err, "failed to create tray icon");
+            None
+        }
+    }
+}
+
+fn has_cli_flag(flag: &str) -> bool {
+    std::env::args().skip(1).any(|arg| arg == flag)
+}
+
+/// Rune's screenshot/inspection runs use headless tooling flags; skip creating
+/// a tray icon (and keep the normal window) for them.
+fn is_headless_cli() -> bool {
+    const FLAGS: &[&str] = &[
+        "--snap",
+        "--scene",
+        "--tree",
+        "--script",
+        "--html",
+        "--list-scenes",
+        "--window-script",
+        "--video",
+        "--frames",
+        "--plan",
+        "--playground",
+        "--inspect-socket",
+        "--stage",
+        "--desktop",
+    ];
+    std::env::args().skip(1).any(|arg| {
+        matches!(arg.as_str(), "--help" | "-h")
+            || FLAGS.iter().any(|flag| {
+                arg.strip_prefix(flag)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            })
+    })
 }
 
 /// Route `tracing` output to `filink.log` next to `config.json`. The app is a
@@ -2890,16 +3999,38 @@ fn init_logging() {
 fn main() {
     init_logging();
 
+    let hidden_start = has_cli_flag(HIDDEN_FLAG);
+    let headless = is_headless_cli();
+
     let app = App::new(spec());
     let handle = app.handle();
-    // Keep the handle on the state: background work added later (folder
-    // picker, long jobs) can wake the UI through `AppHandle::update`.
-    app.init(move || {
-        let mut state = State::new();
-        state.handle = Some(handle.clone());
-        state
-    })
-    .run();
+    let tray = if headless {
+        None
+    } else {
+        spawn_tray(handle.clone())
+    };
+    let close_to_tray = tray.is_some();
+    let init_handle = handle.clone();
+    // Keep the handle on the state: background work (folder picker, autostart
+    // registry updates, long jobs) can wake the UI through `AppHandle::update`.
+    let app = app
+        .init(move || {
+            let mut state = State::new();
+            state.handle = Some(init_handle.clone());
+            state.close_to_tray = close_to_tray;
+            state._tray = tray;
+            state
+        })
+        .on_close_request(on_close_request);
+    // With a tray icon the app outlives its window; `--hidden` (written to the
+    // system login item) starts without opening the main window at all.
+    let app = if close_to_tray { app.keep_running() } else { app };
+    let app = if hidden_start && close_to_tray {
+        app.windowless()
+    } else {
+        app
+    };
+    app.run();
 }
 
 #[cfg(test)]
@@ -2914,6 +4045,112 @@ mod tests {
         assert!(rt.find("topbar").is_some());
         assert!(rt.find("local-pane").is_some());
         assert!(rt.find("remote-pane").is_some());
+    }
+
+    #[test]
+    fn file_panels_show_and_drag_scroll_bars_when_listings_overflow() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let now = now_ms();
+        let many: Vec<FileEntry> = (0..60)
+            .map(|i| FileEntry {
+                name: format!("file-{i:02}.txt"),
+                path: format!("/file-{i:02}.txt"),
+                kind: EntryKind::File,
+                size: 1024 + i,
+                modified: Some(now.saturating_sub(i * 60_000)),
+                hidden: false,
+                readonly: false,
+            })
+            .collect();
+        state.local.total = many.len() as u64;
+        state.local.entries = many.clone();
+        state.local.selected = None;
+        state.remote.total = many.len() as u64;
+        state.remote.entries = many;
+        state.remote.selected = None;
+
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let elements = rt.elements();
+        for pane_key in ["local-pane", "remote-pane"] {
+            let pane = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(pane_key))
+                .unwrap_or_else(|| panic!("{pane_key} missing"));
+            let bars: Vec<_> = elements
+                .iter()
+                .filter(|e| {
+                    e.key.as_deref() == Some("scroll-bar") && e.path.contains(pane_key)
+                })
+                .collect();
+            assert_eq!(bars.len(), 1, "{pane_key} has one vertical scroll bar");
+            let bar = bars[0];
+            assert!(
+                bar.visible[2] > 0.0 && bar.visible[3] > 0.0,
+                "{pane_key} scroll bar must be visible: {:?}",
+                bar.visible
+            );
+            assert!(bar.rect[0] >= pane.rect[0]);
+            assert!(bar.rect[0] + bar.rect[2] <= pane.rect[0] + pane.rect[2] + 0.5);
+            let thumb = elements
+                .iter()
+                .find(|e| {
+                    e.key.as_deref() == Some("thumb")
+                        && e.path.contains(pane_key)
+                        && e.path.contains("scroll-bar")
+                })
+                .unwrap_or_else(|| panic!("{pane_key} scroll thumb missing"));
+            assert!(
+                thumb.visible[2] >= 5.0 && thumb.visible[3] >= 32.0,
+                "{pane_key} scroll thumb must be visible: {:?}",
+                thumb.visible
+            );
+        }
+
+        // Dragging the local pane's thumb scrolls the list.
+        let thumb = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key.as_deref() == Some("thumb")
+                    && e.path.contains("local-pane")
+                    && e.path.contains("scroll-bar")
+            })
+            .expect("local thumb");
+        let row_before = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("l-/file-00.txt"))
+            .expect("first local row")
+            .rect[1];
+        let x = thumb.rect[0] + thumb.rect[2] / 2.0;
+        let y = thumb.rect[1] + thumb.rect[3] / 2.0;
+        rt.pointer_move(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(x, y + 120.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(x, y + 240.0);
+        rt.pointer_up(x, y + 240.0);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let row_after = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("l-/file-00.txt"))
+            .expect("first local row after drag")
+            .rect[1];
+        assert!(
+            row_after < row_before - 100.0,
+            "dragging the thumb must scroll the list: {row_before} -> {row_after}"
+        );
     }
 
     #[test]
@@ -2957,8 +4194,8 @@ mod tests {
 
     #[test]
     fn folders_are_copyable_too() {
-        // Selecting a folder in either pane must arm the copy buttons and not
-        // be refused by the command layer (folders are copied recursively).
+        // Selecting a folder in the active pane must arm the Copy (F5) button
+        // and not be refused by the command layer (folders copy recursively).
         let mut state = State::new();
         seed_demo(&mut state);
         state.local.selected = Some("/Документы".into());
@@ -2966,15 +4203,18 @@ mod tests {
         let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
 
-        // Both buttons are real, enabled buttons (they carry a press handler).
-        let elements = rt.elements();
-        for key in ["upload", "download"] {
-            let el = elements
+        let copy_enabled = |rt: &Runtime<State>| {
+            rt.elements()
                 .iter()
-                .find(|e| e.key.as_deref() == Some(key))
-                .unwrap_or_else(|| panic!("{key} button missing"));
-            assert!(!el.disabled, "{key} should be enabled for a folder");
-        }
+                .find(|e| e.key.as_deref() == Some("copy"))
+                .unwrap_or_else(|| panic!("copy button missing"))
+                .disabled
+        };
+        assert!(!copy_enabled(&rt), "local folder should arm Copy (F5)");
+
+        rt.state.active_side = OpSide::Remote;
+        rt.frame(0.0);
+        assert!(!copy_enabled(&rt), "remote folder should arm Copy (F5)");
 
         rt.state.toast = None;
         rt.state.upload_selected();
@@ -2983,53 +4223,241 @@ mod tests {
     }
 
     #[test]
-    fn changing_the_share_root_resets_the_local_pane() {
+    fn copy_active_follows_the_active_pane() {
         let mut state = State::new();
         seed_demo(&mut state);
-        assert!(!state.local.entries.is_empty());
-        state.handle_response(Response::Config(Ok(filink_core::Config {
-            alias: "Legion-PC".into(),
-            shared_root: std::path::PathBuf::from("D:\\Files"),
-            port: 53317,
-            allow_writes: false,
-        })));
-        assert_eq!(
-            state.status.as_ref().map(|st| st.root.as_str()),
-            Some("D:\\Files")
-        );
-        assert_eq!(state.status.as_ref().map(|st| st.writable), Some(false));
-        // The old listing belonged to the previous root.
-        assert!(state.local.entries.is_empty());
-        assert_eq!(state.local.path, "/");
-        assert!(state.local.loading);
+        state.transfers.clear();
+
+        state.active_side = OpSide::Local;
+        state.copy_active();
+        assert_eq!(state.transfers.len(), 1);
+        assert_eq!(state.transfers[0].direction, Direction::Upload);
+
+        state.active_side = OpSide::Remote;
+        state.copy_active();
+        assert_eq!(state.transfers.len(), 2);
+        assert_eq!(state.transfers[0].direction, Direction::Download);
     }
 
     #[test]
-    fn settings_dialog_offers_folder_picker_and_write_switch() {
+    fn transfer_speed_is_measured_between_progress_samples() {
+        let mut state = State::new();
+        let id = state.queue_transfer(Direction::Upload, "/big.bin", None);
+        state.transfers[0].sample_ms = 1_000;
+        state.apply_transfer_progress(
+            id.clone(),
+            Direction::Upload,
+            "/big.bin".into(),
+            1_048_576,
+            10_485_760,
+            2_000,
+        );
+        assert_eq!(state.transfers[0].status, TransferStatus::Active);
+        assert!((state.transfers[0].speed_bps - 1_048_576.0).abs() < 1.0);
+        assert_eq!(format_speed(state.transfers[0].speed_bps), "1.0 МБ/с");
+
+        // The next sample is smoothed: 60% of the old speed + 40% of the
+        // instantaneous 2 MiB/s.
+        state.apply_transfer_progress(
+            id,
+            Direction::Upload,
+            "/big.bin".into(),
+            3_145_728,
+            10_485_760,
+            3_000,
+        );
+        let expected = 1_048_576.0 * 0.6 + 2_097_152.0 * 0.4;
+        assert!((state.transfers[0].speed_bps - expected).abs() < 1.0);
+        assert_eq!(format_speed(state.transfers[0].speed_bps), "1.4 МБ/с");
+        assert_eq!(format_speed(0.0), "");
+    }
+
+    #[test]
+    fn changing_shares_keeps_the_local_pane() {
         let mut state = State::new();
         seed_demo(&mut state);
-        open_settings(&mut state);
+        // Simulate an already running session: only the first config response
+        // restores the last local directory.
+        state.config_loaded = true;
+        assert!(!state.local.entries.is_empty());
+        state.handle_response(Response::Config(Ok(filink_core::Config {
+            alias: "Legion-PC".into(),
+            shares: vec![SharedFolder::new(
+                std::path::PathBuf::from("D:\\Files"),
+                ShareAccess::ReadOnly,
+            )],
+            port: 53317,
+            theme: ThemePreference::System,
+            ui_scale: 1.0,
+            last_local_path: "/C/Users/Paul".into(),
+        })));
+        assert_eq!(state.shares.len(), 1);
+        assert_eq!(state.shares[0].path, std::path::PathBuf::from("D:\\Files"));
+        assert_eq!(state.shares[0].access, ShareAccess::ReadOnly);
+        assert_eq!(state.status.as_ref().map(|st| st.shares.len()), Some(1));
+        // The host panel always shows the whole PC, so changing what peers can
+        // see must not reset the directory currently open.
+        assert!(!state.local.entries.is_empty());
+        assert_eq!(state.local.path, "/");
+        assert!(!state.local.loading);
+    }
+
+    #[test]
+    fn restores_last_local_directory_from_config() {
+        let mut state = State::new();
+        state.handle_response(Response::Config(Ok(filink_core::Config {
+            last_local_path: "/C/Users/Paul/Documents".into(),
+            ..filink_core::Config::default()
+        })));
+        assert_eq!(state.local.path, "/C/Users/Paul/Documents");
+        assert!(state.local.loading, "restored directory must be browsed");
+        assert!(state.config_loaded);
+    }
+
+    #[test]
+    fn local_directory_change_is_remembered() {
+        let mut state = State::new();
+        state.config_loaded = true;
+        // Simulate the worker's reply after opening a directory; the command
+        // is a no-op without a worker, but the pane still adopts the path.
+        state.handle_response(Response::Local(Ok(filink_protocol::BrowseResponse {
+            path: "/C/Users/Paul/Documents".into(),
+            parent: Some("/C/Users/Paul".into()),
+            entries: Vec::new(),
+            total: 0,
+            offset: 0,
+            limit: filink_protocol::DEFAULT_PAGE_SIZE,
+        })));
+        assert_eq!(state.local.path, "/C/Users/Paul/Documents");
+    }
+
+    #[test]
+    fn shares_dialog_is_opened_by_its_own_button_before_settings() {
+        let mut state = State::new();
+        seed_demo(&mut state);
         let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("settings-alias").is_some());
-        assert!(rt.find("settings-pick-folder").is_some());
-        let (x, y) = rt.find("settings-writable").expect("write switch");
-        assert!(rt.state.status.as_ref().unwrap().writable);
+        let (shares_x, _) = rt.find("shares").expect("shares button");
+        let (settings_x, _) = rt.find("settings").expect("settings button");
+        assert!(
+            shares_x < settings_x,
+            "shares button must sit before the settings button: {shares_x} vs {settings_x}"
+        );
 
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(1.0 / 60.0);
-        // The switch flips the core setting through `SetShare`; until the
-        // worker answers, the toast already tells the user what happened.
+        // Settings now only holds device name and interface preferences.
+        click(&mut rt, "settings");
+        assert!(rt.state.settings_open);
+        assert!(!rt.state.shares_open);
+        assert!(rt.find("settings-alias").is_some());
+        assert!(rt.find("shares-dialog").is_none());
+        assert!(rt.find("share-0").is_none());
+        assert!(rt.find("shares-pick-folder").is_none());
+        click(&mut rt, "settings-close");
+        assert!(!rt.state.settings_open);
+
+        click(&mut rt, "shares");
+        assert!(rt.state.shares_open);
+        assert!(!rt.state.settings_open);
+        assert!(rt.find("shares-dialog").is_some());
+        assert!(rt.find("shares-pick-folder").is_some());
+        assert!(rt.find("shares-close").is_some());
+        assert!(rt.find("share-0").is_some());
+        assert!(rt.find("share-1").is_some());
+        click(&mut rt, "shares-close");
+        assert!(!rt.state.shares_open);
+    }
+
+    #[test]
+    fn shares_dialog_lists_shares_and_toggles_access_modes() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.shares_open = true;
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("share-0").is_some());
+        assert!(rt.find("share-1").is_some());
+        assert!(rt.find("share-0-access").is_some());
+        assert!(rt.find("share-0-remove").is_some());
+        // First demo share is read-write, second read-only.
+        assert_eq!(rt.state.shares[0].access, ShareAccess::ReadWrite);
+        assert_eq!(rt.state.shares[1].access, ShareAccess::ReadOnly);
+
+        click(&mut rt, "share-0-access");
+        assert_eq!(rt.state.shares[0].access, ShareAccess::ReadOnly);
+        assert_eq!(
+            rt.state.status.as_ref().unwrap().shares[0].access,
+            ShareAccess::ReadOnly
+        );
         assert!(
             rt.state
                 .toast
                 .as_ref()
-                .is_some_and(|t| t.text.contains("выключена")),
+                .is_some_and(|t| t.text.contains("только для чтения")),
             "toast: {:?}",
             rt.state.toast
         );
-        assert!(rt.state.status.as_ref().unwrap().writable);
+
+        click(&mut rt, "share-1-access");
+        assert_eq!(rt.state.shares[1].access, ShareAccess::ReadWrite);
+
+        // Removing a share updates the list; the last one cannot be removed.
+        click(&mut rt, "share-1-remove");
+        assert_eq!(rt.state.shares.len(), 1);
+        click(&mut rt, "share-0-remove");
+        assert_eq!(rt.state.shares.len(), 1);
+        assert!(
+            rt.state
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.error && t.text.contains("хотя бы один")),
+            "toast: {:?}",
+            rt.state.toast
+        );
+    }
+
+    #[test]
+    fn main_page_lists_shares_and_opens_them_in_local_pane() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.mobile_tab = MobileTab::Remote;
+        let expected = filink_vfs::SystemVfs::virtual_path(&state.shares[0].path).unwrap();
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("shares-strip").is_some());
+        assert!(rt.find("share-link-0").is_some());
+        assert!(rt.find("share-link-1").is_some());
+
+        click(&mut rt, "share-link-0");
+        assert_eq!(rt.state.mobile_tab, MobileTab::Local);
+        assert_eq!(rt.state.active_side, OpSide::Local);
+        assert!(rt.state.local.loading, "share click must browse the directory");
+        assert_eq!(rt.state.local.history_back.last().unwrap(), "/");
+
+        rt.update(|s, _| {
+            s.handle_response(Response::Local(Ok(filink_protocol::BrowseResponse {
+                path: expected.clone(),
+                parent: None,
+                entries: Vec::new(),
+                total: 0,
+                offset: 0,
+                limit: filink_protocol::DEFAULT_PAGE_SIZE,
+            })));
+        });
+        assert_eq!(rt.state.local.path, expected);
+        assert!(!rt.state.local.loading);
+    }
+
+    #[test]
+    fn shares_dialog_fits_on_a_small_screen_at_150_percent() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.ui_scale = 1.5;
+        state.shares_open = true;
+        let mut rt = Runtime::new(state, view, (430.0, 700.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("shares-dialog").is_some());
+        assert!(rt.find("shares-pick-folder").is_some());
+        assert!(rt.find("shares-close").is_some());
     }
 
     fn click(rt: &mut Runtime<State>, key: &str) {
@@ -3040,18 +4468,234 @@ mod tests {
     }
 
     #[test]
-    fn new_folder_prompt_validates_and_closes() {
+    fn settings_switch_theme_and_scale() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        open_settings(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-theme-system").is_some());
+        assert!(rt.find("settings-theme-light").is_some());
+        assert!(rt.find("settings-theme-dark").is_some());
+        for (key, _) in SCALE_CHOICES {
+            assert!(rt.find(key).is_some(), "scale chip {key} missing");
+        }
+
+        click(&mut rt, "settings-theme-light");
+        assert_eq!(rt.state.theme, ThemePreference::Light);
+        click(&mut rt, "settings-theme-dark");
+        assert_eq!(rt.state.theme, ThemePreference::Dark);
+        click(&mut rt, "settings-theme-system");
+        assert_eq!(rt.state.theme, ThemePreference::System);
+
+        click(&mut rt, "settings-scale-125");
+        assert_eq!(rt.state.ui_scale, 1.25);
+        click(&mut rt, "settings-scale-80");
+        assert_eq!(rt.state.ui_scale, 0.8);
+        click(&mut rt, "settings-scale-100");
+        assert_eq!(rt.state.ui_scale, 1.0);
+    }
+
+    #[test]
+    fn settings_toggle_autostart_launches_hidden_in_tray() {
+        let options = autostart_options();
+        assert_eq!(options.app_id_override(), Some(AUTOSTART_APP_ID));
+        assert_eq!(options.display_name_override(), Some(AUTOSTART_APP_ID));
+        assert_eq!(options.launch_args(), &[HIDDEN_FLAG.to_string()]);
+
+        let mut state = State::new();
+        seed_demo(&mut state);
+        open_settings(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-autostart").is_some());
+        assert!(!rt.state.autostart);
+
+        click(&mut rt, "settings-autostart");
+        assert!(rt.state.autostart);
+        assert!(
+            rt.state
+                .toast
+                .as_ref()
+                .is_some_and(|t| !t.error && t.text.contains("включён")),
+            "toast: {:?}",
+            rt.state.toast
+        );
+
+        click(&mut rt, "settings-autostart");
+        assert!(!rt.state.autostart);
+        assert!(
+            rt.state
+                .toast
+                .as_ref()
+                .is_some_and(|t| !t.error && t.text.contains("выключен")),
+            "toast: {:?}",
+            rt.state.toast
+        );
+
+        // Disabled by the user in Windows Startup Apps: stays unchecked and warns.
+        rt.state.autostart = false;
+        rt.state.toast = None;
+        apply_autostart_result(&mut rt.state, true, Ok(LoginItemStatus::RequiresApproval));
+        assert!(!rt.state.autostart);
+        assert!(rt.state.autostart_busy == false);
+        assert!(
+            rt.state
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.error && t.text.contains("автозагрузки")),
+            "toast: {:?}",
+            rt.state.toast
+        );
+    }
+
+    #[test]
+    fn close_button_hides_to_tray_unless_tray_is_unavailable() {
+        let mut state = State::new();
+        assert!(!should_hide_to_tray(&state));
+        state.close_to_tray = true;
+        assert!(should_hide_to_tray(&state));
+
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let mut decision = None;
+        rt.update(|s, tx| decision = Some(on_close_request(s, tx)));
+        assert_eq!(decision, Some(CloseResponse::Defer));
+    }
+
+    #[test]
+    fn tray_menu_offers_open_and_quit_and_the_icon_is_valid() {
+        let menu = tray_menu();
+        assert_eq!(menu.len(), 3);
+        match &menu[0] {
+            TrayItem::Action { id, label, enabled } => {
+                assert_eq!(id, TRAY_SHOW_ID);
+                assert!(!label.is_empty());
+                assert!(enabled);
+            }
+            other => panic!("unexpected tray item: {other:?}"),
+        }
+        assert!(matches!(&menu[1], TrayItem::Separator));
+        match &menu[2] {
+            TrayItem::Action { id, label, enabled } => {
+                assert_eq!(id, TRAY_QUIT_ID);
+                assert!(!label.is_empty());
+                assert!(enabled);
+            }
+            other => panic!("unexpected tray item: {other:?}"),
+        }
+
+        let icon = tray_icon();
+        assert_eq!(icon.width, 32);
+        assert_eq!(icon.height, 32);
+        assert_eq!(icon.rgba.len(), 32 * 32 * 4);
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn dark_theme_uses_vscode_palette() {
+        let dark = app_theme(true);
+        assert_eq!(dark.bg, Color::srgb(0x1e1e1e));
+        assert_eq!(dark.card, Color::srgb(0x252526));
+        assert_eq!(dark.card_border, Color::srgb(0x3c3c3c));
+        assert_eq!(dark.text, Color::srgb(0xd4d4d4));
+        assert_eq!(dark.text_secondary, Color::srgb(0x9d9d9d));
+        assert_eq!(dark.accent, Color::srgb(0x007acc));
+        assert_eq!(dark.danger, Color::srgb(0xf14c4c));
+        assert_eq!(dark.ok, Color::srgb(0x89d185));
+        // The light palette stays unchanged, but its row selection is
+        // deliberately stronger than the pale old tint.
+        let light = app_theme(false);
+        assert_eq!(light.bg, tok::theme(false).bg);
+        assert_eq!(light.accent, Color { r: 0.31, g: 0.50, b: 1.0, a: 1.0 });
+        assert!(light.selection.a >= 0.28, "light selection too pale");
+        assert!(light.selection.a > dark.selection.a);
+    }
+
+    #[test]
+    fn ui_scale_zooms_the_whole_view() {
         let mut state = State::new();
         seed_demo(&mut state);
         let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
+        assert_eq!(rt.zoom(), 1.0);
+        assert_eq!(rt.viewport(), (1180.0, 760.0));
 
-        click(&mut rt, "local-mkdir");
-        let prompt = rt.state.prompt.as_ref().expect("prompt opened");
-        assert!(prompt.kind == PromptKind::MkDir && prompt.side == OpSide::Local);
-        assert_eq!(prompt.path, "/");
+        rt.update(|s, _| s.ui_scale = 1.25);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.zoom(), 1.25);
+        // Layout gets 1180 / 1.25 = 944 by 760 / 1.25 = 608 view points.
+        assert_eq!(rt.viewport(), (944.0, 608.0));
+    }
+
+    #[test]
+    fn config_response_applies_saved_appearance() {
+        let mut state = State::new();
+        state.handle_response(Response::Config(Ok(filink_core::Config {
+            alias: "Legion-PC".into(),
+            shares: vec![SharedFolder::new(
+                std::path::PathBuf::from("D:\\Files"),
+                ShareAccess::ReadWrite,
+            )],
+            port: 53317,
+            theme: ThemePreference::Light,
+            ui_scale: 1.5,
+            last_local_path: "/".into(),
+        })));
+        assert_eq!(state.theme, ThemePreference::Light);
+        assert_eq!(state.ui_scale, 1.5);
+        // Out-of-range values from a hand-edited config are clamped.
+        state.handle_response(Response::Config(Ok(filink_core::Config {
+            theme: ThemePreference::Dark,
+            ui_scale: 5.0,
+            ..filink_core::Config::default()
+        })));
+        assert_eq!(state.theme, ThemePreference::Dark);
+        assert_eq!(state.ui_scale, filink_core::MAX_UI_SCALE);
+    }
+
+    #[test]
+    fn settings_fit_on_a_small_screen_at_150_percent() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.ui_scale = 1.5;
+        open_settings(&mut state);
+        let mut rt = Runtime::new(state, view, (430.0, 700.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("prompt-input").is_some());
+        assert!(rt.find("settings-dialog").is_some());
+        assert!(rt.find("settings-close").is_some());
+        assert!(rt.find("settings-scale-150").is_some());
+    }
+
+    #[test]
+    fn folder_creation_is_not_available() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("local-mkdir").is_none());
+        assert!(rt.find("remote-mkdir").is_none());
+
+        // Enter on a selected file does not open any dialog or change folder.
+        click(&mut rt, "l-/заметки.txt");
+        rt.key(KeyEvent { key: Key::Enter, mods: rune::Mods::default() });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.prompt.is_none());
+        assert_eq!(rt.state.local.path, "/");
+        assert_eq!(rt.state.local.selected.as_deref(), Some("/заметки.txt"));
+    }
+
+    #[test]
+    fn rename_prefills_the_current_name() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "local-rename");
+        let prompt = rt.state.prompt.as_ref().expect("rename prompt");
+        assert!(prompt.side == OpSide::Local);
+        assert_eq!(prompt.path, "/отчёт.pdf");
+        assert_eq!(rt.state.prompt_edit.text, "отчёт.pdf");
 
         // A name with a path separator is rejected and the dialog stays open.
         rt.state.prompt_edit.replace_text("a/b");
@@ -3065,31 +4709,16 @@ mod tests {
 
         // A good name closes the dialog (the command goes to the worker).
         rt.state.toast = None;
-        rt.state.prompt_edit.replace_text("Отчёты");
+        rt.state.prompt_edit.replace_text("итог.pdf");
         click(&mut rt, "prompt-ok");
         assert!(rt.state.prompt.is_none());
         assert!(rt.state.toast.is_none());
 
         // Escape closes the dialog without doing anything.
-        click(&mut rt, "local-mkdir");
+        click(&mut rt, "local-rename");
         assert!(rt.state.prompt.is_some());
         rt.key(rune::KeyEvent { key: Key::Escape, mods: rune::Mods::default() });
         rt.frame(1.0 / 60.0);
-        assert!(rt.state.prompt.is_none());
-    }
-
-    #[test]
-    fn rename_prefills_the_current_name() {
-        let mut state = State::new();
-        seed_demo(&mut state);
-        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        click(&mut rt, "local-rename");
-        let prompt = rt.state.prompt.as_ref().expect("rename prompt");
-        assert!(prompt.kind == PromptKind::Rename && prompt.side == OpSide::Local);
-        assert_eq!(prompt.path, "/отчёт.pdf");
-        assert_eq!(rt.state.prompt_edit.text, "отчёт.pdf");
-        click(&mut rt, "prompt-cancel");
         assert!(rt.state.prompt.is_none());
     }
 
@@ -3101,6 +4730,11 @@ mod tests {
         assert_eq!(resolve_typed_path("/docs", r"..\Фото").unwrap(), "/Фото");
         assert_eq!(resolve_typed_path("/docs", "../../..").unwrap(), "/");
         assert_eq!(resolve_typed_path("/docs", "  ./a//b/  ").unwrap(), "/docs/a/b");
+        assert_eq!(
+            resolve_typed_path("/", r"C:\Users\Paul").unwrap(),
+            "/C/Users/Paul"
+        );
+        assert_eq!(resolve_typed_path("/C", "d:").unwrap(), "/D");
         assert!(resolve_typed_path("/docs", "   ").is_err());
         assert!(resolve_typed_path("/docs", "bad:name").is_err());
     }
@@ -3179,7 +4813,218 @@ mod tests {
 
         click(&mut rt, "l-parent");
         assert_eq!(rt.state.active_side, OpSide::Local);
+        assert!(rt.state.local.history_back.is_empty());
+        assert!(!rt.state.local.loading);
+
+        click(&mut rt, "l-parent");
         assert_eq!(rt.state.local.history_back, vec!["/Документы"]);
+        assert!(rt.state.local.loading);
+    }
+
+    #[test]
+    fn single_click_selects_and_double_click_opens_folder() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let key = "l-/Документы";
+
+        let (x, y) = rt.find(key).expect("folder row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.local.selected.as_deref(), Some("/Документы"));
+        assert_eq!(rt.state.local.path, "/");
+        assert_eq!(rt.state.active_side, OpSide::Local);
+
+        // The second press within the double-click interval opens the folder.
+        let (x, y) = rt.find(key).expect("folder row");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.local.history_back, vec!["/"]);
+        assert!(rt.state.local.loading);
+    }
+
+    #[test]
+    fn ctrl_click_toggles_multiple_selection() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let ctrl_click = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("{key} not found"));
+            rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::CTRL));
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods::NONE));
+            rt.frame(0.0);
+        };
+        let selected_paths = |rt: &Runtime<State>| -> Vec<String> {
+            rt.state
+                .local
+                .selected_entries(rt.state.show_hidden)
+                .into_iter()
+                .map(|e| e.path.clone())
+                .collect()
+        };
+
+        click(&mut rt, "l-/Документы");
+        assert_eq!(selected_paths(&rt), vec!["/Документы"]);
+
+        ctrl_click(&mut rt, "l-/Фото");
+        ctrl_click(&mut rt, "l-/отчёт.pdf");
+        assert_eq!(
+            selected_paths(&rt),
+            vec!["/Документы", "/Фото", "/отчёт.pdf"]
+        );
+
+        // Ctrl+click on an already selected row removes only that row.
+        ctrl_click(&mut rt, "l-/Фото");
+        assert_eq!(
+            selected_paths(&rt),
+            vec!["/Документы", "/отчёт.pdf"]
+        );
+
+        // Copy (F5) queues every selected entry.
+        rt.state.transfers.clear();
+        rt.state.active_side = OpSide::Local;
+        rt.state.upload_selected();
+        let mut paths: Vec<String> = rt
+            .state
+            .transfers
+            .iter()
+            .map(|t| t.path.clone())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["/Документы", "/отчёт.pdf"]);
+    }
+
+    #[test]
+    fn arrows_move_selection_and_enter_opens_directory() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.local.clear_selection();
+
+        state.move_selection(1);
+        assert_eq!(state.local.selected.as_deref(), Some("/Документы"));
+        state.move_selection(1);
+        assert_eq!(state.local.selected.as_deref(), Some("/Фото"));
+        state.move_selection(-1);
+        assert_eq!(state.local.selected.as_deref(), Some("/Документы"));
+
+        state.activate_selection();
+        assert_eq!(state.local.history_back, vec!["/"]);
+        assert!(state.local.loading);
+    }
+
+    #[test]
+    fn enter_on_parent_row_goes_up() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.local.path = "/Документы".into();
+        state.local.parent = Some("/".into());
+        state.local.selected = Some("/Документы".into());
+
+        state.move_selection(-1);
+        assert!(state.local.parent_selected);
+        assert_eq!(state.local.selected, None);
+
+        state.activate_selection();
+        assert_eq!(state.local.history_back, vec!["/Документы"]);
+        assert!(state.local.loading);
+    }
+
+    #[test]
+    fn entering_a_folder_leaves_focus_on_the_parent_row() {
+        let page = || {
+            Response::Local(Ok(filink_protocol::BrowseResponse {
+                path: "/Документы".into(),
+                parent: Some("/".into()),
+                entries: Vec::new(),
+                total: 0,
+                offset: 0,
+                limit: filink_protocol::DEFAULT_PAGE_SIZE,
+            }))
+        };
+        let enter_and_load = |rt: &mut Runtime<State>, response: Response| {
+            rt.update(|s, tx| {
+                s.handle_response(response);
+                let _ = poll(s, 0.0, tx);
+            });
+            rt.frame(1.0 / 60.0);
+        };
+        let focused = |rt: &mut Runtime<State>| {
+            let mut key = None;
+            rt.update(|_, tx| key = tx.focused().map(str::to_string));
+            key
+        };
+
+        // Enter on the selected folder.
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "l-/Документы");
+        rt.key(KeyEvent { key: Key::Enter, mods: rune::Mods::default() });
+        rt.frame(0.0);
+        assert!(rt.state.local.loading);
+        enter_and_load(&mut rt, page());
+        assert_eq!(rt.state.local.path, "/Документы");
+        assert!(rt.state.local.parent_selected);
+        assert_eq!(rt.state.local.selected, None);
+        assert!(rt.find("l-parent").is_some());
+        assert_eq!(focused(&mut rt).as_deref(), Some("l-parent"));
+
+        // Double click with the mouse.
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "l-/Документы");
+        click(&mut rt, "l-/Документы");
+        assert!(rt.state.local.loading);
+        enter_and_load(&mut rt, page());
+        assert_eq!(rt.state.local.path, "/Документы");
+        assert!(rt.state.local.parent_selected);
+        assert_eq!(rt.state.local.selected, None);
+        assert_eq!(focused(&mut rt).as_deref(), Some("l-parent"));
+    }
+
+    #[test]
+    fn remote_directory_change_selects_parent_row() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.handle_response(Response::Remote(Ok(filink_protocol::BrowseResponse {
+            path: "/Видео".into(),
+            parent: Some("/".into()),
+            entries: Vec::new(),
+            total: 0,
+            offset: 0,
+            limit: filink_protocol::DEFAULT_PAGE_SIZE,
+        })));
+        assert_eq!(state.remote.path, "/Видео");
+        assert!(state.remote.parent_selected);
+        assert_eq!(state.remote.selected, None);
+        assert_eq!(state.focus_list, Some(Panel::Remote));
+    }
+
+    #[test]
+    fn arrows_and_enter_work_while_a_row_has_focus() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        click(&mut rt, "l-/Документы");
+
+        rt.key(KeyEvent { key: Key::Down, mods: rune::Mods::default() });
+        rt.frame(0.0);
+        assert_eq!(rt.state.local.selected.as_deref(), Some("/Фото"));
+
+        rt.key(KeyEvent { key: Key::Enter, mods: rune::Mods::default() });
+        rt.frame(0.0);
+        assert_eq!(rt.state.local.history_back, vec!["/"]);
         assert!(rt.state.local.loading);
     }
 
@@ -3248,7 +5093,7 @@ mod tests {
         state.toggle_hidden();
         assert!(!state.show_hidden);
         assert_eq!(state.local.selected, None);
-        assert!(state.local.selected_entry(state.show_hidden).is_none());
+        assert!(state.local.selected_entries(state.show_hidden).is_empty());
 
         // Even a stale hidden selection cannot be renamed while hidden.
         state.local.selected = Some("/.secret".into());
@@ -3281,7 +5126,7 @@ mod tests {
         click(&mut rt, "remote-delete");
         let confirm = rt.state.confirm_delete.as_ref().expect("confirm opened");
         assert!(confirm.side == OpSide::Remote);
-        assert_eq!(confirm.entry.name, "архив.zip");
+        assert_eq!(confirm.entries[0].name, "архив.zip");
         // Cancelling keeps everything as it was.
         click(&mut rt, "delete-cancel");
         assert!(rt.state.confirm_delete.is_none());
@@ -3292,26 +5137,108 @@ mod tests {
     }
 
     #[test]
-    fn live_transfers_show_a_cancel_button() {
+    fn only_current_transfers_are_shown_in_the_strip() {
+        let render = |state: State| {
+            let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt
+        };
+
         let mut state = State::new();
         seed_demo(&mut state);
-        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        // Active (t1) and queued (t2) transfers can be cancelled; finished
-        // (t3, t4) ones cannot. The cancelled demo transfer (t4) offers retry.
+        let rt = render(state);
+        // Active (t1) and queued (t2) transfers are shown; finished/cancelled
+        // history (t3, t4) is hidden.
+        assert!(rt.find("transfer-t1").is_some());
+        assert!(rt.find("transfer-t2").is_some());
         assert!(rt.find("cancel-t1").is_some());
         assert!(rt.find("cancel-t2").is_some());
-        assert!(rt.find("cancel-t3").is_none());
-        assert!(rt.find("cancel-t4").is_none());
-        assert!(rt.find("retry-t4").is_some());
-        assert!(rt.find("retry-t3").is_none());
-        assert!(rt.find("retry-t1").is_none());
-        // Clicking retry queues a fresh attempt at the front.
-        click(&mut rt, "retry-t4");
-        assert_eq!(rt.state.transfers.len(), 5);
-        assert_eq!(rt.state.transfers[0].status, TransferStatus::Queued);
-        assert!(rt.state.transfers[0].id != "t4");
-        assert_eq!(rt.state.transfers[0].path, "/письмо.txt");
+        assert!(rt.find("transfer-t3").is_none());
+        assert!(rt.find("transfer-t4").is_none());
+
+        // As soon as a transfer finishes its progress row disappears.
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.handle_event(CoreEvent::TransferDone {
+            id: "t1".into(),
+            direction: Direction::Download,
+            path: "/архив.zip".into(),
+        });
+        let rt = render(state);
+        assert!(rt.find("transfer-t1").is_none());
+        assert!(rt.find("cancel-t1").is_none());
+        assert!(rt.find("transfer-t2").is_some());
+
+        // When nothing is live the whole strip disappears.
+        let mut state = State::new();
+        seed_demo(&mut state);
+        state.handle_event(CoreEvent::TransferDone {
+            id: "t1".into(),
+            direction: Direction::Download,
+            path: "/архив.zip".into(),
+        });
+        state.handle_event(CoreEvent::TransferCancelled {
+            id: "t2".into(),
+            direction: Direction::Upload,
+            path: "/Фото".into(),
+        });
+        let rt = render(state);
+        assert!(rt.find("transfer-t1").is_none());
+        assert!(rt.find("transfer-t2").is_none());
+        assert!(rt.find("transfers").is_none());
+    }
+
+    #[test]
+    fn transfer_name_fits_wide_and_truncates_only_in_a_narrow_window() {
+        let long_name = "filink-0.16.0-windows-x64-very-long-archive-name-final.tar.gz";
+        let make_state = || {
+            let mut state = State::new();
+            seed_demo(&mut state);
+            state.transfers.truncate(2);
+            state.transfers[0].path = format!("/{long_name}");
+            state.transfers[0].done = 42;
+            state.transfers[0].total = 100;
+            state
+        };
+        let render = |size: (f32, f32)| {
+            let mut rt = Runtime::new(make_state(), view, size, Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            rt
+        };
+        let name_info = |rt: &Runtime<State>, id: &str| {
+            let key = format!("transfer-name-{id}");
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key.as_str()))
+                .unwrap_or_else(|| panic!("transfer name {id} missing"))
+        };
+
+        let wide = render((1180.0, 760.0));
+        let wide_name = name_info(&wide, "t1");
+        assert_eq!(wide_name.text.as_deref(), Some(long_name));
+        assert!(
+            !wide_name.text_cut,
+            "wide window must show the whole name: {wide_name:?}"
+        );
+
+        let narrow = render((430.0, 820.0));
+        let narrow_name = name_info(&narrow, "t1");
+        assert_eq!(narrow_name.text.as_deref(), Some(long_name));
+        assert!(narrow_name.text_cut, "narrow window must ellipsize the long name");
+        assert!(
+            narrow_name.visible[2] >= 80.0,
+            "the truncated name must stay readable: {:?}",
+            narrow_name.visible
+        );
+        let short_name = name_info(&narrow, "t2");
+        assert!(!short_name.text_cut, "a short name must fit even in a narrow window");
+        let strip = narrow
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("transfers"))
+            .expect("transfers strip");
+        assert!(strip.rect[0] + strip.rect[2] <= 430.0 + 0.5);
     }
 
     #[test]
@@ -3432,6 +5359,7 @@ mod tests {
         std::fs::write(peer_share.join("docs").join("readme.txt"), "read me").unwrap();
         std::fs::write(peer_share.join("docs").join("nested").join("deep.txt"), "deep").unwrap();
         std::fs::write(local_share.join("local.txt"), "local file").unwrap();
+        let local_v = filink_vfs::SystemVfs::virtual_path(&local_share).unwrap();
         // A big file so a transfer stays in flight long enough to observe.
         std::fs::write(peer_share.join("blob.bin"), vec![7u8; 48 * 1024 * 1024]).unwrap();
 
@@ -3482,16 +5410,17 @@ mod tests {
             "initial snapshot should arrive"
         );
 
-        // Local browse through the bridge.
+        // Local browse through the bridge: the host panel can open any folder
+        // on the PC, including the private test directory.
         state.local.loading = true;
-        state.send(Command::BrowseLocal { path: "/".into() });
+        state.send(Command::BrowseLocal { path: local_v.clone() });
         assert!(
             wait_until(
                 &mut state,
                 &mut |s| !s.local.loading && s.local.entries.iter().any(|e| e.name == "local.txt"),
                 Duration::from_secs(10),
             ),
-            "local browse should list the private share, toast: {:?}",
+            "local browse should list the test folder, toast: {:?}",
             state.toast
         );
 
@@ -3581,21 +5510,20 @@ mod tests {
 
         // ---- mutations through the same UI entry points ------------------
 
-        // Local: new folder, then delete it through the confirm dialog.
-        state.open_mkdir(OpSide::Local);
-        state.prompt_edit.replace_text("created-by-ui");
-        state.submit_prompt();
+        // Local: delete a folder through the confirm dialog.
+        std::fs::create_dir(local_share.join("created-by-ui")).unwrap();
+        state.load_local(&local_v);
         assert!(
             wait_until(
                 &mut state,
-                &mut |s| local_share.join("created-by-ui").is_dir()
+                &mut |s| !s.local.loading
                     && s.local.entries.iter().any(|e| e.name == "created-by-ui"),
                 Duration::from_secs(10),
             ),
-            "local mkdir should land and refresh the pane, toast: {:?}",
+            "local listing should include the new folder, toast: {:?}",
             state.toast
         );
-        state.local.selected = Some("/created-by-ui".into());
+        state.local.selected = Some(format!("{local_v}/created-by-ui"));
         state.ask_delete(OpSide::Local);
         state.confirm_delete_now();
         assert!(
@@ -3608,7 +5536,7 @@ mod tests {
             state.toast
         );
 
-        // Remote: browse into /docs, rename a file, delete it, make a folder.
+        // Remote: browse into /docs, rename a file, delete it.
         state.load_remote("/docs");
         assert!(
             wait_until(
@@ -3646,18 +5574,6 @@ mod tests {
             "remote delete should remove the file, toast: {:?}",
             state.toast
         );
-        state.open_mkdir(OpSide::Remote);
-        state.prompt_edit.replace_text("from-ui");
-        state.submit_prompt();
-        assert!(
-            wait_until(
-                &mut state,
-                &mut |_| peer_share.join("docs").join("from-ui").is_dir(),
-                Duration::from_secs(10),
-            ),
-            "remote mkdir should create the folder on the peer, toast: {:?}",
-            state.toast
-        );
 
         // ---- transfer queue: browsing is not blocked, transfers cancel ----
 
@@ -3678,7 +5594,7 @@ mod tests {
         state.download_selected();
         let blob_id = state.transfers[0].id.clone();
         state.local.loading = true;
-        state.send(Command::BrowseLocal { path: "/".into() });
+        state.send(Command::BrowseLocal { path: local_v.clone() });
         assert!(
             wait_until(&mut state, &mut |s| !s.local.loading, Duration::from_secs(5)),
             "local browse should answer while the transfer runs"
@@ -3716,7 +5632,7 @@ mod tests {
         );
         // The worker is still responsive after the cancel.
         state.local.loading = true;
-        state.send(Command::BrowseLocal { path: "/".into() });
+        state.send(Command::BrowseLocal { path: local_v.clone() });
         assert!(
             wait_until(&mut state, &mut |s| !s.local.loading, Duration::from_secs(5)),
             "browse after cancel should answer"

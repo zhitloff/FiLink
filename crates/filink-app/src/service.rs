@@ -9,9 +9,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use filink_core::{Cancel, Config, Core, CoreError, CoreEvent, ServerStatus};
+use filink_core::{
+    Cancel, Config, Core, CoreError, CoreEvent, ServerStatus, SharedFolder, ThemePreference,
+};
 use filink_discovery::DiscoveredDevice;
-use filink_protocol::{child_path, BrowseResponse, DEFAULT_PAGE_SIZE};
+use filink_protocol::{BrowseResponse, DEFAULT_PAGE_SIZE};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
 
@@ -38,13 +40,19 @@ pub enum Command {
     /// Cancel a queued or running transfer by its `id`.
     Cancel { id: String },
     SetAlias { alias: String },
-    /// Replace the shared folder and the peer-write switch (settings dialog).
+    /// Replace the shared folders and their access modes (settings dialog).
+    SetShares { shares: Vec<SharedFolder> },
+    /// Single-folder compatibility wrapper.
+    #[allow(dead_code)]
     SetShare { root: PathBuf, allow_writes: bool },
+    /// Save the local UI theme and interface scale (does not touch the network).
+    SetUiPrefs { theme: ThemePreference, ui_scale: f32 },
+    /// Remember the last directory shown in the host's local panel.
+    SetLastLocalPath { path: String },
     Rescan,
 
     // Filesystem mutations. `fingerprint: None` means the local shared
     // folder; `Some(fp)` performs the operation on that peer.
-    MakeDir { fingerprint: Option<String>, parent: String, name: String },
     Rename { fingerprint: Option<String>, from: String, to: String },
     Delete { fingerprint: Option<String>, path: String },
 }
@@ -67,8 +75,8 @@ pub enum Response {
     Remote(Result<BrowseResponse, String>),
     Transfer { id: String, outcome: TransferOutcome },
     Config(Result<Config, String>),
-    /// Outcome of a [`Command::MakeDir`] / [`Command::Rename`] /
-    /// [`Command::Delete`]; the UI reloads the panes on success.
+    /// Outcome of a [`Command::Rename`] / [`Command::Delete`]; the UI reloads
+    /// the panes on success.
     Op(Result<(), String>),
 }
 
@@ -141,6 +149,10 @@ impl Service {
                             }
                         });
                     }
+
+                    // Send the saved UI preferences first so the window paints
+                    // the right theme/scale before the server finishes starting.
+                    let _ = resp_tx.send(Response::Config(Ok(core.config())));
 
                     let start_result = core.start().await;
                     if let Err(err) = &start_result {
@@ -367,6 +379,16 @@ async fn handle(
                 }),
             )
         }
+        Command::SetShares { shares } => {
+            let result = core.set_shares(shares).await;
+            send(
+                resp,
+                Response::Config(match result {
+                    Ok(()) => Ok(core.config()),
+                    Err(err) => Err(err.to_string()),
+                }),
+            )
+        }
         Command::SetShare { root, allow_writes } => {
             let result = core.set_share(root, allow_writes).await;
             send(
@@ -377,25 +399,28 @@ async fn handle(
                 }),
             )
         }
+        Command::SetUiPrefs { theme, ui_scale } => {
+            let result = core.set_ui_preferences(theme, ui_scale);
+            send(
+                resp,
+                Response::Config(match result {
+                    Ok(()) => Ok(core.config()),
+                    Err(err) => Err(err.to_string()),
+                }),
+            )
+        }
+        Command::SetLastLocalPath { path } => {
+            if let Err(err) = core.set_last_local_path(&path) {
+                tracing::warn!(%err, "failed to save last local directory");
+            }
+            Ok(())
+        }
         Command::Rescan => {
             let snapshot = Snapshot {
                 status: Some(core.status().await),
                 devices: core.devices().await,
             };
             send(resp, Response::Snapshot(Box::new(snapshot)))
-        }
-        Command::MakeDir { fingerprint, parent, name } => {
-            let result = match fingerprint {
-                Some(fp) => {
-                    let path = child_path(&parent, &name);
-                    core.make_dir_peer(&fp, &path).await
-                }
-                None => {
-                    let path = child_path(&parent, &name);
-                    core.make_dir_local(&path).await
-                }
-            };
-            send(resp, Response::Op(result.map_err(|err| err.to_string())))
         }
         Command::Rename { fingerprint, from, to } => {
             let result = match fingerprint {
@@ -474,19 +499,25 @@ pub fn now_ms() -> u64 {
     filink_discovery::now_ms()
 }
 
-/// Directory used for `config.json` / `identity.json`.
+/// Directory used for `filink.json`, `identity.json`, logs and transfer parts.
 ///
-/// `FILINK_CONFIG_DIR` overrides the per-user default — handy for running a
-/// second instance on the same PC (its own identity and shared folder) to
-/// test discovery and transfers against yourself.
+/// By default it is `~/.filink` (`%USERPROFILE%\.filink` on Windows).
+/// `FILINK_CONFIG_DIR` overrides it — handy for running a second instance on
+/// the same PC (its own identity and shared folders) to test discovery and
+/// transfers against yourself.
 pub fn default_config_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("FILINK_CONFIG_DIR")
         && !dir.is_empty()
     {
         return PathBuf::from(dir);
     }
-    directories::ProjectDirs::from("dev", "filink", "FiLink")
-        .map(|dirs| dirs.config_dir().to_path_buf())
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".filink");
+    }
+    directories::BaseDirs::new()
+        .map(|dirs| dirs.home_dir().join(".filink"))
         .unwrap_or_else(|| PathBuf::from(".filink"))
 }
 

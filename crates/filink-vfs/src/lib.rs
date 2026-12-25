@@ -11,9 +11,13 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite};
 
 mod local;
 mod readonly;
+mod shared;
+mod system;
 
 pub use local::LocalVfs;
 pub use readonly::ReadOnlyVfs;
+pub use shared::{MountSpec, SharedVfs};
+pub use system::SystemVfs;
 
 /// Read handle that can also seek, which the server needs for `Range`.
 ///
