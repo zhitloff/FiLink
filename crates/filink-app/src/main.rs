@@ -420,7 +420,10 @@ struct State {
 
     /// Tray icon handle; dropping it removes the icon, so it lives with the state.
     _tray: Option<Tray>,
-    /// The close button hides the window to the tray instead of quitting.
+    /// Whether a system tray icon is available in this session.
+    tray_available: bool,
+    /// Saved preference: the close button hides the window to the tray instead
+    /// of quitting. Off by default, so closing the window exits FiLink.
     close_to_tray: bool,
 
     prompt: Option<Prompt>,
@@ -465,6 +468,7 @@ impl State {
             autostart: false,
             autostart_busy: false,
             _tray: None,
+            tray_available: false,
             close_to_tray: false,
             prompt: None,
             prompt_edit: TextEdit::default(),
@@ -1384,6 +1388,7 @@ impl State {
                 self.shares = config.shares;
                 self.theme = config.theme;
                 self.ui_scale = clamp_ui_scale(config.ui_scale);
+                self.close_to_tray = config.close_to_tray;
                 self.send(Command::Rescan);
                 if first_config {
                     // Reopen the local directory remembered in filink.json.
@@ -1519,21 +1524,27 @@ fn setup(state: &mut State, _waker: rune::Waker) {
     }
 }
 
-/// The window close button (X, Alt+F4) does not quit FiLink: the window is
-/// hidden and the app keeps running in the tray. A real quit comes from the
-/// tray menu (`AppHandle::quit`) or from the OS session ending.
+/// The window close button (X, Alt+F4) either hides the window to the tray
+/// (when the preference is on and a tray icon exists) or fully quits FiLink.
+/// The tray menu's "Выход" always performs a real quit.
 fn on_close_request(state: &mut State, _tx: &mut Tx) -> CloseResponse {
-    if !should_hide_to_tray(state) {
-        return CloseResponse::Close;
+    if should_hide_to_tray(state) {
+        if let Some(handle) = &state.handle {
+            handle.hide();
+        }
+        return CloseResponse::Defer;
     }
     if let Some(handle) = &state.handle {
-        handle.hide();
+        // With `keep_running` a plain Close would only hide the window, so
+        // explicitly request the full quit.
+        handle.quit();
+        return CloseResponse::Defer;
     }
-    CloseResponse::Defer
+    CloseResponse::Close
 }
 
 fn should_hide_to_tray(state: &State) -> bool {
-    state.close_to_tray && !rune::quitting()
+    state.close_to_tray && state.tray_available && !rune::quitting()
 }
 
 fn poll(state: &mut State, _now: f64, tx: &mut Tx) -> bool {
@@ -2863,6 +2874,17 @@ fn settings_modal(s: &State, t: AppTheme, view_height: f32) -> El {
         }));
     }
 
+    let mut close_row = row().w_full().gap(6.0).flex_wrap();
+    for (close_to_tray, key, label) in [
+        (false, "settings-close-quit", "Выгружать приложение"),
+        (true, "settings-close-tray", "Оставить в трее"),
+    ] {
+        let selected = s.close_to_tray == close_to_tray;
+        close_row = close_row.child(choice_chip(key, label, selected, t, move |s, _| {
+            choose_close_to_tray(s, close_to_tray)
+        }));
+    }
+
     let content = col()
         .w_full()
         .gap(12.0)
@@ -2912,10 +2934,16 @@ fn settings_modal(s: &State, t: AppTheme, view_height: f32) -> El {
                     toggle_autostart,
                 )),
         )
+        .child(text("При закрытии окна").font(type_::LABEL).color(t.text_secondary))
+        .child(close_row)
         .child(
-            text("Закрытие окна сворачивает FiLink в трей; для полного выхода используйте меню значка в трее.")
-                .font(type_::LABEL)
-                .color(t.text_secondary),
+            text(if s.close_to_tray {
+                "Окно скрывается в трей, FiLink продолжает обмен файлами; полный выход — через меню значка в трее."
+            } else {
+                "Закрытие окна полностью завершает FiLink."
+            })
+            .font(type_::LABEL)
+            .color(t.text_secondary),
         );
 
     // The content scrolls inside a bounded body so the dialog still fits on
@@ -3362,6 +3390,15 @@ fn choose_scale(s: &mut State, scale: f32) {
     }
     s.ui_scale = scale;
     s.send(Command::SetUiPrefs { theme: s.theme, ui_scale: scale });
+}
+
+/// Choose whether closing the window quits the app or hides it to the tray.
+fn choose_close_to_tray(s: &mut State, close_to_tray: bool) {
+    if s.close_to_tray == close_to_tray {
+        return;
+    }
+    s.close_to_tray = close_to_tray;
+    s.send(Command::SetCloseToTray { close_to_tray });
 }
 
 /// Login item options: launch FiLink with `--hidden`, so system startup only
@@ -4072,7 +4109,7 @@ fn main() {
     } else {
         spawn_tray(handle.clone())
     };
-    let close_to_tray = tray.is_some();
+    let has_tray = tray.is_some();
     let init_handle = handle.clone();
     // Keep the handle on the state: background work (folder picker, autostart
     // registry updates, long jobs) can wake the UI through `AppHandle::update`.
@@ -4080,15 +4117,18 @@ fn main() {
         .init(move || {
             let mut state = State::new();
             state.handle = Some(init_handle.clone());
-            state.close_to_tray = close_to_tray;
+            // The saved preference arrives with the first config response; the
+            // default is to fully quit when the window is closed.
+            state.close_to_tray = false;
+            state.tray_available = has_tray;
             state._tray = tray;
             state
         })
         .on_close_request(on_close_request);
     // With a tray icon the app outlives its window; `--hidden` (written to the
     // system login item) starts without opening the main window at all.
-    let app = if close_to_tray { app.keep_running() } else { app };
-    let app = if hidden_start && close_to_tray {
+    let app = if has_tray { app.keep_running() } else { app };
+    let app = if hidden_start && has_tray {
         app.windowless()
     } else {
         app
@@ -4388,6 +4428,7 @@ mod tests {
             theme: ThemePreference::System,
             ui_scale: 1.0,
             last_local_path: "/C/Users/Paul".into(),
+            close_to_tray: false,
         })));
         assert_eq!(state.shares.len(), 1);
         assert_eq!(state.shares[0].path, std::path::PathBuf::from("D:\\Files"));
@@ -4648,17 +4689,50 @@ mod tests {
     }
 
     #[test]
-    fn close_button_hides_to_tray_unless_tray_is_unavailable() {
+    fn close_button_quits_by_default_and_hides_to_tray_when_selected() {
         let mut state = State::new();
         assert!(!should_hide_to_tray(&state));
+        state.tray_available = true;
+        // Default preference: closing the window fully quits the app.
+        assert!(!should_hide_to_tray(&state));
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let mut decision = None;
+        rt.update(|s, tx| decision = Some(on_close_request(s, tx)));
+        assert_eq!(decision, Some(CloseResponse::Close));
+
+        // "Keep in tray" hides the window instead of closing it.
+        let mut state = State::new();
+        state.tray_available = true;
         state.close_to_tray = true;
         assert!(should_hide_to_tray(&state));
-
         let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(false, 1.0));
         rt.frame(0.0);
         let mut decision = None;
         rt.update(|s, tx| decision = Some(on_close_request(s, tx)));
         assert_eq!(decision, Some(CloseResponse::Defer));
+
+        // Without a tray icon the preference cannot hide the window.
+        let mut state = State::new();
+        state.close_to_tray = true;
+        assert!(!should_hide_to_tray(&state));
+    }
+
+    #[test]
+    fn settings_switch_close_behavior() {
+        let mut state = State::new();
+        seed_demo(&mut state);
+        open_settings(&mut state);
+        let mut rt = Runtime::new(state, view, (1180.0, 760.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("settings-close-quit").is_some());
+        assert!(rt.find("settings-close-tray").is_some());
+        assert!(!rt.state.close_to_tray);
+
+        click(&mut rt, "settings-close-tray");
+        assert!(rt.state.close_to_tray);
+        click(&mut rt, "settings-close-quit");
+        assert!(!rt.state.close_to_tray);
     }
 
     #[test]
@@ -4740,9 +4814,11 @@ mod tests {
             theme: ThemePreference::Light,
             ui_scale: 1.5,
             last_local_path: "/".into(),
+            close_to_tray: true,
         })));
         assert_eq!(state.theme, ThemePreference::Light);
         assert_eq!(state.ui_scale, 1.5);
+        assert!(state.close_to_tray);
         // Out-of-range values from a hand-edited config are clamped.
         state.handle_response(Response::Config(Ok(filink_core::Config {
             theme: ThemePreference::Dark,
@@ -4764,6 +4840,8 @@ mod tests {
         assert!(rt.find("settings-dialog").is_some());
         assert!(rt.find("settings-close").is_some());
         assert!(rt.find("settings-scale-150").is_some());
+        assert!(rt.find("settings-close-quit").is_some());
+        assert!(rt.find("settings-close-tray").is_some());
     }
 
     #[test]

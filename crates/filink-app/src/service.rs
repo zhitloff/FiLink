@@ -47,6 +47,8 @@ pub enum Command {
     SetShare { root: PathBuf, allow_writes: bool },
     /// Save the local UI theme and interface scale (does not touch the network).
     SetUiPrefs { theme: ThemePreference, ui_scale: f32 },
+    /// Save whether closing the window hides to the tray or quits the app.
+    SetCloseToTray { close_to_tray: bool },
     /// Remember the last directory shown in the host's local panel.
     SetLastLocalPath { path: String },
     Rescan,
@@ -401,6 +403,16 @@ async fn handle(
         }
         Command::SetUiPrefs { theme, ui_scale } => {
             let result = core.set_ui_preferences(theme, ui_scale);
+            send(
+                resp,
+                Response::Config(match result {
+                    Ok(()) => Ok(core.config()),
+                    Err(err) => Err(err.to_string()),
+                }),
+            )
+        }
+        Command::SetCloseToTray { close_to_tray } => {
+            let result = core.set_close_to_tray(close_to_tray);
             send(
                 resp,
                 Response::Config(match result {

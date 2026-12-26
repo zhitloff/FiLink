@@ -210,6 +210,9 @@ pub struct Config {
     /// Last directory opened in the host's local panel (virtual path, e.g.
     /// `/C/Users/Paul/Documents` on Windows or `/home/paul` on Unix).
     pub last_local_path: String,
+    /// Keep FiLink running in the tray when the window is closed. `false`
+    /// (the default) fully quits the app on window close.
+    pub close_to_tray: bool,
 }
 
 impl Default for Config {
@@ -221,6 +224,7 @@ impl Default for Config {
             theme: ThemePreference::System,
             ui_scale: DEFAULT_UI_SCALE,
             last_local_path: "/".to_string(),
+            close_to_tray: false,
         }
     }
 }
@@ -238,6 +242,7 @@ struct RawConfig {
     theme: ThemePreference,
     ui_scale: f32,
     last_local_path: String,
+    close_to_tray: bool,
 }
 
 impl Default for RawConfig {
@@ -252,6 +257,7 @@ impl Default for RawConfig {
             theme: defaults.theme,
             ui_scale: defaults.ui_scale,
             last_local_path: defaults.last_local_path,
+            close_to_tray: defaults.close_to_tray,
         }
     }
 }
@@ -490,6 +496,17 @@ impl Core {
         let mut config = self.config.write().unwrap();
         config.theme = theme;
         config.ui_scale = clamp_ui_scale(ui_scale);
+        save_json(&self.dir.join(CONFIG_FILE), &*config)?;
+        Ok(())
+    }
+
+    /// Save whether closing the window hides FiLink to the tray or quits it.
+    pub fn set_close_to_tray(&self, close_to_tray: bool) -> Result<(), CoreError> {
+        let mut config = self.config.write().unwrap();
+        if config.close_to_tray == close_to_tray {
+            return Ok(());
+        }
+        config.close_to_tray = close_to_tray;
         save_json(&self.dir.join(CONFIG_FILE), &*config)?;
         Ok(())
     }
@@ -965,6 +982,7 @@ fn load_config(dir: &Path) -> Option<Config> {
         } else {
             normalize_virtual_path(&raw.last_local_path).unwrap_or_else(|_| "/".to_string())
         },
+        close_to_tray: raw.close_to_tray,
     };
     // Migrate the old single-folder format (`sharedRoot` + `allowWrites`).
     config.shares.retain(|share| !share.path.as_os_str().is_empty());
@@ -1472,10 +1490,17 @@ mod tests {
             assert_eq!(core.config().ui_scale, MAX_UI_SCALE);
             core.set_ui_preferences(ThemePreference::Light, f32::NAN).unwrap();
             assert_eq!(core.config().ui_scale, DEFAULT_UI_SCALE);
+            assert!(!core.config().close_to_tray);
+            core.set_close_to_tray(true).unwrap();
+            assert!(core.config().close_to_tray);
         }
         let reopened = Core::new(&dir).unwrap();
         assert_eq!(reopened.config().theme, ThemePreference::Light);
         assert_eq!(reopened.config().ui_scale, DEFAULT_UI_SCALE);
+        assert!(reopened.config().close_to_tray);
+        reopened.set_close_to_tray(false).unwrap();
+        let reopened = Core::new(&dir).unwrap();
+        assert!(!reopened.config().close_to_tray);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
