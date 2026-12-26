@@ -19,7 +19,7 @@ use filink_discovery::DiscoveredDevice;
 use filink_protocol::{EntryKind, FileEntry};
 use std::time::Duration;
 
-use rune::tok::{self, Theme, radius, type_};
+use rune::tok::{Theme, radius, type_};
 use rune::{
     App, AppHandle, AppSpec, Chrome, CloseResponse, Color, ColorScheme, Cursor, Cx, El,
     FileDialogOptions,
@@ -53,42 +53,59 @@ impl std::ops::Deref for AppTheme {
     }
 }
 
-/// Dark theme borrowed from VS Code "Dark+": editor `#1e1e1e`, side bar
-/// `#252526`, borders `#3c3c3c`, text `#d4d4d4`, secondary `#9d9d9d` and the
-/// signature blue `#007acc`.
+/// Balanced "slate" themes: the dark one is a soft blue-grey charcoal instead
+/// of near-black, and the light one uses muted paper tones instead of pure
+/// white. Both share the same accent and semantic colours.
 fn app_theme(dark: bool) -> AppTheme {
-    if !dark {
+    if dark {
         return AppTheme {
-            base: tok::theme(false),
-            accent: Color { r: 0.31, g: 0.50, b: 1.0, a: 1.0 },
-            selection: Color { r: 0.31, g: 0.50, b: 1.0, a: 0.30 },
-            danger: Color { r: 0.92, g: 0.35, b: 0.35, a: 1.0 },
-            ok: Color { r: 0.35, g: 0.80, b: 0.50, a: 1.0 },
+            base: Theme {
+                bg: Color::srgb_u8(0x23, 0x28, 0x30),
+                card: Color::srgb_u8(0x2c, 0x32, 0x3c),
+                card_border: Color::srgb_u8(0x41, 0x49, 0x58),
+                text: Color::srgb_u8(0xe6, 0xea, 0xf0),
+                text_secondary: Color::srgb_u8(0xa3, 0xad, 0xbb),
+                separator: Color::srgb_u8(0x3a, 0x41, 0x4e),
+                control_track: Color::srgb_u8(0x41, 0x49, 0x58),
+                control_off: Color::srgb_u8(0x4a, 0x52, 0x62),
+                indicator: Color::srgb_u8(0x5b, 0x9b, 0xff),
+                knob: Color::srgb_u8(0xf4, 0xf6, 0xfa),
+                hover: Color::srgba_u8(0xff, 0xff, 0xff, 0x12),
+                press: Color::srgba_u8(0xff, 0xff, 0xff, 0x22),
+                shadow: Color::srgba_u8(0x00, 0x00, 0x00, 0xa0),
+                shadow_soft: Color::srgba_u8(0x00, 0x00, 0x00, 0x60),
+                edge: Color::srgba_u8(0x00, 0x00, 0x00, 0x70),
+                knob_shadow: Color::srgba_u8(0x00, 0x00, 0x00, 0x60),
+            },
+            accent: Color::srgb_u8(0x5b, 0x9b, 0xff),
+            selection: Color::srgba_u8(0x5b, 0x9b, 0xff, 0x40),
+            danger: Color::srgb_u8(0xf0, 0x7a, 0x7a),
+            ok: Color::srgb_u8(0x8f, 0xd1, 0x9a),
         };
     }
     AppTheme {
         base: Theme {
-            bg: Color::srgb(0x1e1e1e),
-            card: Color::srgb(0x252526),
-            card_border: Color::srgb(0x3c3c3c),
-            text: Color::srgb(0xd4d4d4),
-            text_secondary: Color::srgb(0x9d9d9d),
-            separator: Color::srgb(0x333333),
-            control_track: Color::srgb(0x3c3c3c),
-            control_off: Color::srgb(0x3c3c3c),
-            indicator: Color::srgb(0x007acc),
-            knob: Color::srgb(0xffffff),
-            hover: Color::srgba_u8(0xff, 0xff, 0xff, 0x14),
-            press: Color::srgba_u8(0xff, 0xff, 0xff, 0x24),
-            shadow: Color::srgba_u8(0x00, 0x00, 0x00, 0xb4),
-            shadow_soft: Color::srgba_u8(0x00, 0x00, 0x00, 0x70),
-            edge: Color::srgba_u8(0x00, 0x00, 0x00, 0x80),
-            knob_shadow: Color::srgba_u8(0x00, 0x00, 0x00, 0x66),
+            bg: Color::srgb_u8(0xe1, 0xe5, 0xec),
+            card: Color::srgb_u8(0xee, 0xf1, 0xf5),
+            card_border: Color::srgb_u8(0xc5, 0xcd, 0xd9),
+            text: Color::srgb_u8(0x20, 0x26, 0x30),
+            text_secondary: Color::srgb_u8(0x56, 0x62, 0x73),
+            separator: Color::srgb_u8(0xcd, 0xd4, 0xdf),
+            control_track: Color::srgb_u8(0xc9, 0xd0, 0xdc),
+            control_off: Color::srgb_u8(0xbc, 0xc5, 0xd3),
+            indicator: Color::srgb_u8(0x2f, 0x6f, 0xe0),
+            knob: Color::srgb_u8(0xff, 0xff, 0xff),
+            hover: Color::srgba_u8(0x20, 0x26, 0x30, 0x10),
+            press: Color::srgba_u8(0x20, 0x26, 0x30, 0x1f),
+            shadow: Color::srgba_u8(0x1e, 0x26, 0x34, 0x30),
+            shadow_soft: Color::srgba_u8(0x1e, 0x26, 0x34, 0x16),
+            edge: Color::srgba_u8(0x1e, 0x26, 0x34, 0x38),
+            knob_shadow: Color::srgba_u8(0x1e, 0x26, 0x34, 0x48),
         },
-        accent: Color::srgb(0x007acc),
-        selection: Color { r: 0.0, g: 0.478, b: 0.8, a: 0.26 },
-        danger: Color::srgb(0xf14c4c),
-        ok: Color::srgb(0x89d185),
+        accent: Color::srgb_u8(0x2f, 0x6f, 0xe0),
+        selection: Color::srgba_u8(0x2f, 0x6f, 0xe0, 0x48),
+        danger: Color::srgb_u8(0xc9, 0x47, 0x43),
+        ok: Color::srgb_u8(0x2f, 0x9e, 0x63),
     }
 }
 
@@ -4655,21 +4672,22 @@ mod tests {
     }
 
     #[test]
-    fn dark_theme_uses_vscode_palette() {
+    fn themes_use_balanced_slate_palette() {
         let dark = app_theme(true);
-        assert_eq!(dark.bg, Color::srgb(0x1e1e1e));
-        assert_eq!(dark.card, Color::srgb(0x252526));
-        assert_eq!(dark.card_border, Color::srgb(0x3c3c3c));
-        assert_eq!(dark.text, Color::srgb(0xd4d4d4));
-        assert_eq!(dark.text_secondary, Color::srgb(0x9d9d9d));
-        assert_eq!(dark.accent, Color::srgb(0x007acc));
-        assert_eq!(dark.danger, Color::srgb(0xf14c4c));
-        assert_eq!(dark.ok, Color::srgb(0x89d185));
-        // The light palette stays unchanged, but its row selection is
-        // deliberately stronger than the pale old tint.
+        assert_eq!(dark.bg, Color::srgb(0x232830));
+        assert_eq!(dark.card, Color::srgb(0x2c323c));
+        assert_eq!(dark.card_border, Color::srgb(0x414958));
+        assert_eq!(dark.text, Color::srgb(0xe6eaf0));
+        assert_eq!(dark.text_secondary, Color::srgb(0xa3adbb));
+        assert_eq!(dark.accent, Color::srgb(0x5b9bff));
+        assert_eq!(dark.danger, Color::srgb(0xf07a7a));
+        assert_eq!(dark.ok, Color::srgb(0x8fd19a));
+        // The light theme is a muted paper grey rather than pure white, with a
+        // comfortably visible row selection.
         let light = app_theme(false);
-        assert_eq!(light.bg, tok::theme(false).bg);
-        assert_eq!(light.accent, Color { r: 0.31, g: 0.50, b: 1.0, a: 1.0 });
+        assert_eq!(light.bg, Color::srgb(0xe1e5ec));
+        assert_eq!(light.card, Color::srgb(0xeef1f5));
+        assert_eq!(light.accent, Color::srgb(0x2f6fe0));
         assert!(light.selection.a >= 0.28, "light selection too pale");
         assert!(light.selection.a > dark.selection.a);
     }
