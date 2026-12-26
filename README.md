@@ -78,6 +78,25 @@ packaging/macos/build-dmg.sh universal  # arm64 + x86_64 одним бинарн
 попросить подтвердить открытие в «Системные настройки → Конфиденциальность и
 безопасность».
 
+### Сборка APK для Android
+
+Нужны Rust с Android-таргетами (`rustup target add aarch64-linux-android`,
+`armv7-linux-androideabi`, `x86_64-linux-android`), Android SDK с NDK,
+`kotlinc` и JDK. Сборка идёт без Gradle через `rune android build`:
+
+```bash
+packaging/android/build-apk.sh                 # arm64-v8a
+packaging/android/build-apk.sh arm64-v8a,armeabi-v7a
+```
+
+Готовый подписанный debug-ключом release APK лежит в
+`dist/FiLink-<версия>-android-<abi>.apk`, рядом пишется
+`dist/build-info-android.txt`. На Android настройки и журнал хранятся во
+внутреннем каталоге приложения (`<filesDir>/config/dev.filink.app`), а общий
+по умолчанию каталог — `<filesDir>/shared`. Приложение использует
+`WifiManager.MulticastLock`, чтобы discovery-анонсы в локальной Wi-Fi сети
+доходили до приложения.
+
 ### Проверки
 
 ```powershell
@@ -261,4 +280,6 @@ HTTP API (`/api/nfc/v1`): `GET /info`, `POST /register`, `POST /browse`,
 1. TLS + pinning + PIN.
 2. Поиск, превью, избранные устройства.
 3. Автоочистка старых частей, пауза как отдельное состояние.
-4. Мобильные сборки: Rune Android (`android_main!`, safe area уже учтены) и iOS.
+4. Мобильные сборки: Android APK уже собирается (`android_main!`, safe area и
+   узкий layout учтены); впереди iOS и полноценный доступ к общей памяти Android
+   через Storage Access Framework.

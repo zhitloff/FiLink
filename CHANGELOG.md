@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.20.0 — 2026-12-26
+
+* **Android APK**: `filink-app` теперь собирается как `cdylib` с экспортом
+  `rune::android_main!`; добавлены `AndroidManifest.xml`, иконки лаунчера,
+  Kotlin-активити `FilinkActivity` с `WifiManager.MulticastLock` для
+  multicast-обнаружения и разрешения на сеть/Wi-Fi multicast.
+* **Хранение на Android**: конфиг и журнал пишутся в
+  `<filesDir>/config/dev.filink.app`, а каталог по умолчанию для обмена —
+  `<filesDir>/shared` (вместо корня файловой системы); локальная панель на
+  Android стартует с этого каталога.
+* Сборка: `packaging/android/build-apk.sh` собирает подписанный release APK
+  через `rune android build` и кладёт его в `dist/` вместе с
+  `build-info-android.txt`. Разрешения: `INTERNET`, `ACCESS_NETWORK_STATE`,
+  `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE`, а также legacy-доступ к
+  внешнему хранилищу на старых Android.
+
 ## 0.19.5 — 2026-12-26
 
 * **Безопасность симлинков в расшаренных папках**: `LocalVfs` больше не пишет

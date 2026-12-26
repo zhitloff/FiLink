@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "filink_app"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
 [[bin]]
 name = "filink"
 path = "src/main.rs"
@@ -24,4 +29,7 @@ directories.workspace = true
 
 [dev-dependencies]
 filink-server.workspace = true
+
+[package.metadata.rune.android]
+sources = ["android/src"]
 

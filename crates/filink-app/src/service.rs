@@ -548,6 +548,15 @@ pub fn default_config_dir() -> PathBuf {
     {
         return PathBuf::from(dir);
     }
+    #[cfg(target_os = "android")]
+    {
+        if let Some(files) = rune::android::files_dir() {
+            return files.join("config").join("dev.filink.app");
+        }
+        if let Some(dirs) = rune::dirs::AppDirs::new("dev.filink.app") {
+            return dirs.config().to_path_buf();
+        }
+    }
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
         && !home.is_empty()
     {

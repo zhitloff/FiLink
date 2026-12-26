@@ -329,11 +329,19 @@ impl Core {
         config.shares.retain(|share| !share.path.as_os_str().is_empty());
         if config.shares.is_empty() {
             config.shares.push(SharedFolder::new(
-                default_share_root(),
+                default_share_root(&dir),
                 ShareAccess::ReadWrite,
             ));
         }
         config.ui_scale = clamp_ui_scale(config.ui_scale);
+        #[cfg(target_os = "android")]
+        if config.last_local_path == "/"
+            && let Some(share) = config.shares.first()
+            && let Some(path) = share.path.to_str()
+            && path.starts_with('/')
+        {
+            config.last_local_path = path.replace('\\', "/");
+        }
         save_json(&dir.join(CONFIG_FILE), &config)?;
 
         let (local_vfs, peer_vfs) = build_vfs(&dir, &config)?;
@@ -1105,7 +1113,18 @@ fn default_alias() -> String {
         .to_string()
 }
 
-fn default_share_root() -> PathBuf {
+fn default_share_root(config_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        // Android apps cannot share the whole filesystem without extra
+        // permissions; keep the default share inside the app's files folder.
+        let _ = config_dir;
+        if let Some(files) = config_dir.parent().and_then(Path::parent) {
+            return files.join("shared");
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = config_dir;
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
