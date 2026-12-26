@@ -357,10 +357,18 @@ enum OpSide {
     Remote,
 }
 
-/// A rename dialog in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptKind {
+    Rename,
+    /// Android has no path-based folder picker, so the path is typed in-app.
+    AddShare,
+}
+
+/// A rename or add-share dialog in progress.
 struct Prompt {
+    kind: PromptKind,
     side: OpSide,
-    /// The entry being renamed.
+    /// The entry being renamed (empty for [`PromptKind::AddShare`]).
     path: String,
 }
 
@@ -1043,14 +1051,53 @@ impl State {
         }
         self.prompt_edit.replace_text(entry.name.clone());
         self.prompt = Some(Prompt {
+            kind: PromptKind::Rename,
             side,
             path: entry.path,
         });
     }
 
-    /// Validate the name and send the command for the open dialog.
+    /// Open the in-app path prompt for adding a shared directory. Used on
+    /// Android, where Rune's path-based native folder picker is unavailable.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn open_add_share_prompt(&mut self) {
+        let current = self.local.path.trim().trim_end_matches('/').to_string();
+        let already_shared = self
+            .shares
+            .iter()
+            .any(|share| share.path.to_string_lossy().trim_end_matches('/') == current);
+        let initial = if current.starts_with('/') && current != "/" && !already_shared {
+            current
+        } else if std::path::Path::new("/storage/emulated/0/Download").is_dir() {
+            "/storage/emulated/0/Download".to_string()
+        } else if std::path::Path::new("/storage/emulated/0").is_dir() {
+            "/storage/emulated/0".to_string()
+        } else {
+            self.shares
+                .first()
+                .and_then(|share| share.path.to_str())
+                .filter(|path| path.starts_with('/'))
+                .map(str::to_string)
+                .unwrap_or_else(|| "/storage/emulated/0".to_string())
+        };
+        self.prompt_edit.replace_text(initial);
+        self.prompt = Some(Prompt {
+            kind: PromptKind::AddShare,
+            side: OpSide::Local,
+            path: String::new(),
+        });
+    }
+
+    /// Validate the name/path and send the command for the open dialog.
     fn submit_prompt(&mut self) {
         let Some(prompt) = self.prompt.take() else { return };
+        match prompt.kind {
+            PromptKind::Rename => self.submit_rename_prompt(prompt),
+            PromptKind::AddShare => self.submit_add_share_prompt(prompt),
+        }
+    }
+
+    fn submit_rename_prompt(&mut self, prompt: Prompt) {
         let name = self.prompt_edit.text.trim().to_string();
         let bad = name.is_empty()
             || name == "."
@@ -1074,6 +1121,42 @@ impl State {
             from: prompt.path,
             to,
         });
+    }
+
+    fn submit_add_share_prompt(&mut self, prompt: Prompt) {
+        let raw = self.prompt_edit.text.trim().to_string();
+        if raw.is_empty() || !raw.starts_with('/') {
+            self.toast("Укажите полный путь, например /storage/emulated/0/Download", true);
+            self.prompt = Some(prompt);
+            return;
+        }
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() {
+            self.toast("Выберите каталог, а не корень", true);
+            self.prompt = Some(prompt);
+            return;
+        }
+        let path = std::path::PathBuf::from(trimmed);
+        let is_dir = std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
+        if !is_dir {
+            self.toast("Каталог не найден или недоступен", true);
+            self.prompt = Some(prompt);
+            return;
+        }
+        if std::fs::read_dir(&path).is_err() {
+            self.toast("Нет доступа к каталогу — разрешите FiLink доступ к файлам", true);
+            self.prompt = Some(prompt);
+            return;
+        }
+        let canonical = path.canonicalize().unwrap_or(path);
+        if self.shares.iter().any(|share| share.path == canonical) {
+            self.toast("Этот каталог уже открыт", true);
+            return;
+        }
+        let mut shares = self.shares.clone();
+        shares.push(SharedFolder::new(canonical, ShareAccess::ReadWrite));
+        apply_shares(self, shares);
+        self.toast("Каталог добавлен (чтение и запись)", false);
     }
 
     /// Ask for confirmation before deleting the selected entries.
@@ -1803,9 +1886,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(shares_strip(s, t))
         .child(body);
 
-    if let Some(prompt) = &s.prompt {
-        root = root.child(prompt_modal(prompt, s, t));
-    }
     if let Some(confirm) = &s.confirm_delete {
         root = root.child(delete_modal(confirm, t));
     }
@@ -1814,6 +1894,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if s.shares_open {
         root = root.child(shares_modal(s, t, height));
+    }
+    if let Some(prompt) = &s.prompt {
+        root = root.child(prompt_modal(prompt, s, t));
     }
     root
 }
@@ -1941,7 +2024,7 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: AppTheme, wide: bool) -> El {
     let shares_button = icon_button(
         "shares",
         icon_folder(t.text_secondary),
-        "Доступ к каталогам ПК",
+        "Доступ к каталогам",
         t,
         |s: &mut State, _| toggle_shares_modal(s),
     );
@@ -2012,7 +2095,7 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: AppTheme, wide: bool) -> El {
             .child(icon_button(
                 "shares",
                 icon_folder(t.text_secondary),
-                "Доступ к каталогам ПК",
+                "Доступ к каталогам",
                 t,
                 |s: &mut State, _| toggle_shares_modal(s),
             ))
@@ -3077,7 +3160,7 @@ fn shares_modal(s: &State, t: AppTheme, view_height: f32) -> El {
     let dialog = col()
         .key("shares-dialog")
         .role("dialog")
-        .label("Доступ к каталогам ПК")
+        .label("Доступ к каталогам")
         .w(480.0)
         .max_w_full()
         .max_h(max_dialog_h)
@@ -3090,7 +3173,7 @@ fn shares_modal(s: &State, t: AppTheme, view_height: f32) -> El {
         .modal_tx(true, |s: &mut State, _| s.shares_open = false)
         .on_escape(|s: &mut State, _| s.shares_open = false)
         .child(
-            text("Доступ к каталогам ПК")
+            text("Доступ к каталогам")
                 .role("heading")
                 .level(2)
                 .font(type_::TITLE)
@@ -3267,12 +3350,29 @@ fn toggle_switch(
 // ----- rename prompt --------------------------------------------------------
 
 fn prompt_modal(prompt: &Prompt, s: &State, t: AppTheme) -> El {
-    let title = "Переименовать";
-    let ok_label = "Переименовать";
-    let where_text = prompt.path.clone();
+    let add_share = prompt.kind == PromptKind::AddShare;
+    let title = if add_share { "Добавить каталог" } else { "Переименовать" };
+    let ok_label = if add_share { "Добавить" } else { "Переименовать" };
+    let input_label = if add_share { "Путь к каталогу" } else { "Имя" };
+    let where_text = if add_share {
+        "Введите полный путь к каталогу, например /storage/emulated/0/Download".to_string()
+    } else {
+        prompt.path.clone()
+    };
+    let where_el = if add_share {
+        text(where_text)
+            .font(type_::LABEL)
+            .color(t.text_secondary)
+            .wrap()
+    } else {
+        text(where_text)
+            .font(type_::MONO_CAPTION)
+            .color(t.text_secondary)
+            .truncate()
+    };
     let input = text_input(&s.prompt_edit, type_::BODY)
         .key("prompt-input")
-        .label("Имя")
+        .label(input_label)
         .single_line()
         .autofocus()
         .w_full()
@@ -3306,12 +3406,7 @@ fn prompt_modal(prompt: &Prompt, s: &State, t: AppTheme) -> El {
                 .font(type_::TITLE)
                 .color(t.text),
         )
-        .child(
-            text(where_text)
-                .font(type_::MONO_CAPTION)
-                .color(t.text_secondary)
-                .truncate(),
-        )
+        .child(where_el)
         .child(input)
         .child(
             row()
@@ -3542,22 +3637,33 @@ fn apply_shares(s: &mut State, shares: Vec<SharedFolder>) {
 
 /// Native folder picker for adding a shared directory; the answer arrives on
 /// a later frame and reconfigures the core through `SetShares`.
+///
+/// Android has no path-based folder dialog in Rune (SAF only returns document
+/// handles), so there we ask for the directory path in an in-app prompt.
 fn pick_add_share_folder(s: &mut State, tx: &mut Tx) {
-    let start = s
-        .shares
-        .first()
-        .map(|share| share.path.clone());
-    let options = FileDialogOptions {
-        title: "Добавить каталог".into(),
-        directory: start,
-        confirm_label: Some("Открыть".into()),
-        ..Default::default()
-    };
-    tx.open_folder(options, |s: &mut State, result, _tx| match result {
-        Ok(Some(path)) => add_share(s, path),
-        Ok(None) => {}
-        Err(err) => s.toast(format!("Не удалось открыть выбор папки: {err}"), true),
-    });
+    #[cfg(target_os = "android")]
+    {
+        let _ = tx;
+        s.open_add_share_prompt();
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let start = s
+            .shares
+            .first()
+            .map(|share| share.path.clone());
+        let options = FileDialogOptions {
+            title: "Добавить каталог".into(),
+            directory: start,
+            confirm_label: Some("Открыть".into()),
+            ..Default::default()
+        };
+        tx.open_folder(options, |s: &mut State, result, _tx| match result {
+            Ok(Some(path)) => add_share(s, path),
+            Ok(None) => {}
+            Err(err) => s.toast(format!("Не удалось открыть выбор папки: {err}"), true),
+        });
+    }
 }
 
 fn add_share(s: &mut State, path: std::path::PathBuf) {
@@ -4960,6 +5066,53 @@ mod tests {
         rt.key(rune::KeyEvent { key: Key::Escape, mods: rune::Mods::default() });
         rt.frame(1.0 / 60.0);
         assert!(rt.state.prompt.is_none());
+    }
+
+    #[test]
+    fn add_share_prompt_accepts_existing_directory_and_draws_above_shares_modal() {
+        let dir = std::env::temp_dir().join(format!(
+            "filink-add-share-prompt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = State::new();
+        state.local.path = dir.to_string_lossy().to_string();
+        state.shares_open = true;
+        state.open_add_share_prompt();
+        assert!(
+            state
+                .prompt
+                .as_ref()
+                .is_some_and(|p| p.kind == PromptKind::AddShare)
+        );
+        let mut rt = Runtime::new(state, view, (430.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("prompt-ok").is_some());
+        assert!(rt.find("shares-dialog").is_some());
+
+        rt.state.prompt_edit.replace_text("relative/dir");
+        click(&mut rt, "prompt-ok");
+        assert!(rt.state.prompt.is_some(), "invalid path must keep the dialog");
+        assert!(
+            rt.state
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.error && t.text.contains("полный путь")),
+            "toast: {:?}",
+            rt.state.toast
+        );
+
+        rt.state.toast = None;
+        rt.state
+            .prompt_edit
+            .replace_text(dir.to_string_lossy().to_string());
+        click(&mut rt, "prompt-ok");
+        assert!(rt.state.prompt.is_none());
+        assert!(rt.state.shares_open, "shares dialog stays open behind the prompt");
+        let canonical = dir.canonicalize().unwrap();
+        assert!(rt.state.shares.iter().any(|share| share.path == canonical));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

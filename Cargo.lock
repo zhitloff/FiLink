@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "filink-app"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "directories",
  "filink-core",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "filink-client"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "bytes",
  "filink-protocol",
@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "filink-core"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "filink-client",
  "filink-discovery",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "filink-discovery"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "filink-protocol",
  "if-addrs",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "filink-protocol"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "filink-server"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "axum",
  "filink-client",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "filink-vfs"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "async-trait",
  "filink-protocol",
