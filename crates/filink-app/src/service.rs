@@ -31,8 +31,10 @@ const TRANSFER_TIME_LIMIT: Duration = Duration::from_secs(30 * 60);
 pub enum Command {
     Start,
     Stop,
-    BrowseLocal { path: String },
-    BrowsePeer { fingerprint: String, path: String },
+    /// `request_id` lets the UI ignore a stale listing that arrives after a
+    /// newer navigation to another folder/device.
+    BrowseLocal { request_id: u64, path: String },
+    BrowsePeer { request_id: u64, fingerprint: String, path: String },
     /// Start a download. `id` is chosen by the UI so it can match progress
     /// events and cancel the transfer before the first event arrives.
     Download { id: String, fingerprint: String, remote_path: String, dest_dir: String },
@@ -73,8 +75,8 @@ pub enum TransferOutcome {
 pub enum Response {
     Snapshot(Box<Snapshot>),
     Server(Result<ServerStatus, String>),
-    Local(Result<BrowseResponse, String>),
-    Remote(Result<BrowseResponse, String>),
+    Local { request_id: u64, result: Result<BrowseResponse, String> },
+    Remote { request_id: u64, result: Result<BrowseResponse, String> },
     Transfer { id: String, outcome: TransferOutcome },
     Config(Result<Config, String>),
     /// Outcome of a [`Command::Rename`] / [`Command::Delete`]; the UI reloads
@@ -341,16 +343,29 @@ async fn handle(
             core.stop().await;
             send(resp, Response::Server(Ok(core.status().await)))
         }
-        Command::BrowseLocal { path } => send(
-            resp,
-            Response::Local(map_browse(core.browse_local(&path, 0, DEFAULT_PAGE_SIZE).await)),
-        ),
-        Command::BrowsePeer { fingerprint, path } => send(
-            resp,
-            Response::Remote(map_browse(
-                core.browse_peer(&fingerprint, &path, 0, DEFAULT_PAGE_SIZE).await,
-            )),
-        ),
+        // Browsing and mutations run as their own tasks so a slow or
+        // unresponsive peer can never block Cancel, local browsing or other
+        // commands in the worker loop.
+        Command::BrowseLocal { request_id, path } => {
+            let core = core.clone();
+            let resp = resp.clone();
+            tokio::spawn(async move {
+                let result = map_browse(core.browse_local(&path, 0, DEFAULT_PAGE_SIZE).await);
+                let _ = resp.send(Response::Local { request_id, result });
+            });
+            Ok(())
+        }
+        Command::BrowsePeer { request_id, fingerprint, path } => {
+            let core = core.clone();
+            let resp = resp.clone();
+            tokio::spawn(async move {
+                let result = map_browse(
+                    core.browse_peer(&fingerprint, &path, 0, DEFAULT_PAGE_SIZE).await,
+                );
+                let _ = resp.send(Response::Remote { request_id, result });
+            });
+            Ok(())
+        }
         Command::Download { id, fingerprint, remote_path, dest_dir } => {
             queue.spawn(
                 core.clone(),
@@ -435,18 +450,28 @@ async fn handle(
             send(resp, Response::Snapshot(Box::new(snapshot)))
         }
         Command::Rename { fingerprint, from, to } => {
-            let result = match fingerprint {
-                Some(fp) => core.rename_peer(&fp, &from, &to).await,
-                None => core.rename_local(&from, &to).await,
-            };
-            send(resp, Response::Op(result.map_err(|err| err.to_string())))
+            let core = core.clone();
+            let resp = resp.clone();
+            tokio::spawn(async move {
+                let result = match fingerprint {
+                    Some(fp) => core.rename_peer(&fp, &from, &to).await,
+                    None => core.rename_local(&from, &to).await,
+                };
+                let _ = resp.send(Response::Op(result.map_err(|err| err.to_string())));
+            });
+            Ok(())
         }
         Command::Delete { fingerprint, path } => {
-            let result = match fingerprint {
-                Some(fp) => core.delete_peer(&fp, &path).await,
-                None => core.delete_local(&path).await,
-            };
-            send(resp, Response::Op(result.map_err(|err| err.to_string())))
+            let core = core.clone();
+            let resp = resp.clone();
+            tokio::spawn(async move {
+                let result = match fingerprint {
+                    Some(fp) => core.delete_peer(&fp, &path).await,
+                    None => core.delete_local(&path).await,
+                };
+                let _ = resp.send(Response::Op(result.map_err(|err| err.to_string())));
+            });
+            Ok(())
         }
     }
 }

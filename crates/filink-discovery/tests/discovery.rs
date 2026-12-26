@@ -63,6 +63,21 @@ async fn two_instances_find_each_other() {
         .iter()
         .all(|device| device.info.fingerprint != "fp-alpha"));
 
-    alpha.stop();
-    beta.stop();
+    // Stopping says goodbye so the peer table drops us without waiting for
+    // the TTL to expire.
+    alpha.shutdown().await;
+    let mut gone = false;
+    for _ in 0..20 {
+        if beta
+            .snapshot()
+            .iter()
+            .all(|device| device.info.fingerprint != "fp-alpha")
+        {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "alpha remained in beta's table after goodbye");
+    beta.shutdown().await;
 }

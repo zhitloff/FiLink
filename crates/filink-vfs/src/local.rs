@@ -93,6 +93,38 @@ impl LocalVfs {
     }
 }
 
+/// Remove a directory that is empty apart from leftover hidden staging parts
+/// (`.filink-*`). Normal user content is never touched: if anything else is
+/// present, the original "directory not empty" error is returned. Without this
+/// a transfer cancelled in a freshly downloaded folder leaves a hidden part
+/// that makes the folder impossible to delete from the UI.
+pub(crate) async fn remove_dir_if_empty_or_staging(dir: &Path) -> io::Result<()> {
+    match tokio::fs::remove_dir(dir).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => {
+            let mut reader = tokio::fs::read_dir(dir).await?;
+            let mut staging = Vec::new();
+            while let Some(entry) = reader.next_entry().await? {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let file_type = entry.file_type().await?;
+                if name.starts_with(".filink-") && !file_type.is_dir() {
+                    staging.push(entry.path());
+                } else {
+                    return Err(err);
+                }
+            }
+            if staging.is_empty() {
+                return Err(err);
+            }
+            for path in staging {
+                tokio::fs::remove_file(path).await?;
+            }
+            tokio::fs::remove_dir(dir).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn map_io(err: io::Error) -> VfsError {
     use io::ErrorKind::*;
     match err.kind() {
@@ -226,7 +258,14 @@ impl Vfs for LocalVfs {
 
     async fn metadata(&self, path: &str) -> Result<FileEntry, VfsError> {
         let norm = normalize_virtual_path(path)?;
-        let target = self.resolve_existing(&norm)?;
+        let target = if norm == "/" {
+            self.canonical_root.clone()
+        } else {
+            let (parent, name) = self.resolve_parent(&norm)?;
+            parent.join(name)
+        };
+        // Do not follow a leaf symlink: report the link itself, matching
+        // `browse`, and never leak metadata of a target outside the root.
         let metadata = tokio::fs::symlink_metadata(&target).await.map_err(map_io)?;
         let file_type = metadata.file_type();
         let kind = if file_type.is_symlink() {
@@ -241,6 +280,8 @@ impl Vfs for LocalVfs {
     }
 
     async fn open_read(&self, path: &str) -> Result<ReadHandle, VfsError> {
+        // Reads may follow a symlink only when its target is still inside the
+        // root (resolve_existing canonicalizes and verifies containment).
         let target = self.resolve_existing(path)?;
         let file = tokio::fs::File::open(&target).await.map_err(map_io)?;
         Ok(Box::new(file))
@@ -248,8 +289,20 @@ impl Vfs for LocalVfs {
 
     async fn open_write(&self, path: &str, offset: u64) -> Result<WriteHandle, VfsError> {
         self.ensure_writable()?;
-        let (parent, name) = self.resolve_parent(path)?;
+        let norm = normalize_virtual_path(path)?;
+        let (parent, name) = self.resolve_parent(&norm)?;
         let target = parent.join(&name);
+
+        // Never write through a symlink at the final component: File::create
+        // and OpenOptions follow it, which would escape the shared root.
+        match tokio::fs::symlink_metadata(&target).await {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(VfsError::PermissionDenied);
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(map_io(err)),
+        }
 
         if offset == 0 {
             let file = tokio::fs::File::create(&target).await.map_err(map_io)?;
@@ -277,24 +330,40 @@ impl Vfs for LocalVfs {
 
     async fn rename(&self, from: &str, to: &str) -> Result<(), VfsError> {
         self.ensure_writable()?;
-        let source = self.resolve_existing(from)?;
-        let (parent, name) = self.resolve_parent(to)?;
+        let from_norm = normalize_virtual_path(from)?;
+        let to_norm = normalize_virtual_path(to)?;
+        if from_norm == "/" || to_norm == "/" {
+            return Err(VfsError::PermissionDenied);
+        }
+        // Operate on the directory entries themselves (lstat semantics), so
+        // renaming a symlink moves the link instead of its target.
+        let (source_parent, source_name) = self.resolve_parent(&from_norm)?;
+        let source = source_parent.join(source_name);
+        tokio::fs::symlink_metadata(&source).await.map_err(map_io)?;
+
+        let (parent, name) = self.resolve_parent(&to_norm)?;
         let target = parent.join(name);
-        if target.exists() {
-            return Err(VfsError::AlreadyExists);
+        match tokio::fs::symlink_metadata(&target).await {
+            Ok(_) => return Err(VfsError::AlreadyExists),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(map_io(err)),
         }
         tokio::fs::rename(source, target).await.map_err(map_io)
     }
 
     async fn remove(&self, path: &str) -> Result<(), VfsError> {
         self.ensure_writable()?;
-        let target = self.resolve_existing(path)?;
-        if target == self.canonical_root {
+        let norm = normalize_virtual_path(path)?;
+        if norm == "/" {
             return Err(VfsError::PermissionDenied);
         }
+        // lstat semantics: deleting a symlink removes the link, not the file
+        // or directory it points to.
+        let (parent, name) = self.resolve_parent(&norm)?;
+        let target = parent.join(name);
         let metadata = tokio::fs::symlink_metadata(&target).await.map_err(map_io)?;
         if metadata.is_dir() {
-            tokio::fs::remove_dir(&target).await.map_err(map_io)
+            crate::local::remove_dir_if_empty_or_staging(&target).await.map_err(map_io)
         } else {
             tokio::fs::remove_file(&target).await.map_err(map_io)
         }
@@ -381,6 +450,64 @@ mod tests {
             vfs.metadata("/sub").await,
             Err(VfsError::NotFound)
         ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symlinks_cannot_escape_or_redirect_mutations() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("symlink-root");
+        let outside = temp_root("symlink-outside");
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, b"original").unwrap();
+        symlink(&secret, root.join("link")).unwrap();
+
+        let vfs = LocalVfs::new(&root).unwrap();
+
+        // The listing and stat expose the link itself.
+        let page = vfs.browse("/", 0, 10).await.unwrap();
+        let link = page.entries.iter().find(|e| e.name == "link").unwrap();
+        assert_eq!(link.kind, EntryKind::Symlink);
+        let meta = vfs.metadata("/link").await.unwrap();
+        assert_eq!(meta.kind, EntryKind::Symlink);
+
+        // Writing through the link is refused and leaves the target alone.
+        assert!(matches!(
+            vfs.open_write("/link", 0).await,
+            Err(VfsError::PermissionDenied)
+        ));
+        assert_eq!(std::fs::read(&secret).unwrap(), b"original");
+
+        // Renaming and deleting operate on the link, not on its target.
+        vfs.rename("/link", "/moved").await.unwrap();
+        assert!(std::fs::symlink_metadata(root.join("moved")).unwrap().file_type().is_symlink());
+        vfs.remove("/moved").await.unwrap();
+        assert!(!root.join("moved").exists());
+        assert_eq!(std::fs::read(&secret).unwrap(), b"original");
+        assert!(secret.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn removing_a_folder_clears_leftover_staging_parts_only() {
+        let root = temp_root("staging-remove");
+        let vfs = LocalVfs::new(&root).unwrap();
+        vfs.create_dir("/incoming").await.unwrap();
+        std::fs::write(root.join("incoming").join(".filink-dl-abc.part"), b"part").unwrap();
+
+        // A folder holding only a hidden staging part can be deleted.
+        vfs.remove("/incoming").await.unwrap();
+        assert!(!root.join("incoming").exists());
+
+        // Real content still protects the folder.
+        vfs.create_dir("/photos").await.unwrap();
+        std::fs::write(root.join("photos").join("keep.txt"), b"keep").unwrap();
+        std::fs::write(root.join("photos").join(".filink-dl-abc.part"), b"part").unwrap();
+        assert!(vfs.remove("/photos").await.is_err());
+        assert!(root.join("photos").join("keep.txt").exists());
     }
 
     #[tokio::test]

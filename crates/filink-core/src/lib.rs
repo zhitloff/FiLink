@@ -305,7 +305,24 @@ impl Core {
         std::fs::create_dir_all(&dir)?;
 
         let identity = load_or_create_identity(&dir)?;
-        let mut config = load_config(&dir).unwrap_or_default();
+        let mut config = match load_config(&dir) {
+            Ok(Some(config)) => config,
+            Ok(None) => Config::default(),
+            Err(err) => {
+                // Keep the unreadable file for inspection instead of silently
+                // losing it when the default config is saved below.
+                let config_path = dir.join(CONFIG_FILE);
+                let backup_path = dir.join(format!("{CONFIG_FILE}.corrupt"));
+                let backed_up = std::fs::copy(&config_path, &backup_path).is_ok();
+                tracing::warn!(
+                    %err,
+                    backup = %backup_path.display(),
+                    backed_up,
+                    "config is corrupted, starting from defaults"
+                );
+                Config::default()
+            }
+        };
         if config.alias.trim().is_empty() {
             config.alias = default_alias();
         }
@@ -350,6 +367,7 @@ impl Core {
 
     pub fn device_info(&self) -> DeviceInfo {
         let config = self.config.read().unwrap();
+        let upload = config.shares.iter().any(|share| share.access.is_writable());
         DeviceInfo {
             alias: config.alias.clone(),
             version: PROTOCOL_VERSION.to_string(),
@@ -358,13 +376,20 @@ impl Core {
             fingerprint: self.identity.fingerprint.clone(),
             port: config.port,
             protocol: "http".to_string(),
-            capabilities: Capabilities::default(),
+            capabilities: Capabilities {
+                upload,
+                ..Capabilities::default()
+            },
         }
     }
 
     /// Start the peer server and multicast discovery.
     pub async fn start(&self) -> Result<(), CoreError> {
         let _guard = self.lifecycle.lock().await;
+        self.start_locked().await
+    }
+
+    async fn start_locked(&self) -> Result<(), CoreError> {
         if self.server.lock().await.is_some() {
             return Ok(());
         }
@@ -423,6 +448,10 @@ impl Core {
 
     pub async fn stop(&self) {
         let _guard = self.lifecycle.lock().await;
+        self.stop_locked().await;
+    }
+
+    async fn stop_locked(&self) {
         let task = self.discovery_task.lock().await.take();
         if let Some(task) = task {
             task.abort();
@@ -436,7 +465,8 @@ impl Core {
                     fingerprint: device.info.fingerprint,
                 });
             }
-            discovery.stop();
+            // Send the goodbye packet and let the discovery task finish.
+            discovery.shutdown().await;
         }
         let server = self.server.lock().await.take();
         if let Some(server) = server {
@@ -444,6 +474,17 @@ impl Core {
         }
         tracing::info!("core stopped");
         let _ = self.events.send(CoreEvent::ServerStopped);
+    }
+
+    /// Restart the network stack atomically under the lifecycle lock so two
+    /// concurrent settings changes cannot interleave stop/start.
+    async fn restart_if_running(&self) -> Result<(), CoreError> {
+        let _guard = self.lifecycle.lock().await;
+        if self.server.lock().await.is_none() {
+            return Ok(());
+        }
+        self.stop_locked().await;
+        self.start_locked().await
     }
 
     pub async fn is_running(&self) -> bool {
@@ -475,15 +516,16 @@ impl Core {
     pub async fn set_alias(&self, alias: String) -> Result<(), CoreError> {
         {
             let mut config = self.config.write().unwrap();
-            config.alias = alias;
-            save_json(&self.dir.join(CONFIG_FILE), &*config)?;
+            if config.alias == alias {
+                return Ok(());
+            }
+            let mut candidate = config.clone();
+            candidate.alias = alias;
+            save_json(&self.dir.join(CONFIG_FILE), &candidate)?;
+            *config = candidate;
         }
         // Restart so the new alias is announced immediately.
-        if self.is_running().await {
-            self.stop().await;
-            self.start().await?;
-        }
-        Ok(())
+        self.restart_if_running().await
     }
 
     /// Save local UI appearance preferences (theme and interface scale). This
@@ -535,20 +577,25 @@ impl Core {
                 "at least one directory must be shared".into(),
             ));
         }
+        // Build the new backends first: if a directory cannot be opened the
+        // saved config and the running VFS must stay untouched.
+        let candidate = {
+            let config = self.config.read().unwrap();
+            let mut candidate = config.clone();
+            candidate.shares = shares;
+            candidate
+        };
+        let (local_vfs, peer_vfs) = build_vfs(&self.dir, &candidate)?;
         {
             let mut config = self.config.write().unwrap();
-            config.shares = shares;
-            save_json(&self.dir.join(CONFIG_FILE), &*config)?;
+            let mut updated = config.clone();
+            updated.shares = candidate.shares.clone();
+            save_json(&self.dir.join(CONFIG_FILE), &updated)?;
+            *config = updated;
         }
-        let config = self.config();
-        let (local_vfs, peer_vfs) = build_vfs(&self.dir, &config)?;
         *self.local_vfs.write().unwrap() = local_vfs;
         *self.peer_vfs.write().unwrap() = peer_vfs;
-        if self.is_running().await {
-            self.stop().await;
-            self.start().await?;
-        }
-        Ok(())
+        self.restart_if_running().await
     }
 
     /// Convenience wrapper for a single shared directory (kept for callers
@@ -730,8 +777,8 @@ impl Core {
         if cancel.is_some_and(Cancel::is_cancelled) {
             return Err(ClientError::Cancelled.into());
         }
-        let client = self.client_for(fingerprint).await?;
-        let entry = client.metadata(remote_path).await?;
+        let client = self.client_for_cancellable(fingerprint, cancel).await?;
+        let entry = metadata_cancellable(&client, remote_path, cancel).await?;
 
         let vfs = self.local_vfs.read().unwrap().clone();
         let dest_dir = normalize_virtual_path(dest_dir)?;
@@ -825,14 +872,14 @@ impl Core {
         if cancel.is_some_and(Cancel::is_cancelled) {
             return Err(ClientError::Cancelled.into());
         }
-        let client = self.client_for(fingerprint).await?;
+        let client = self.client_for_cancellable(fingerprint, cancel).await?;
         let vfs = self.local_vfs.read().unwrap().clone();
         let entry = vfs.metadata(local_path).await?;
         let remote_dir = normalize_virtual_path(remote_dir)?;
         let name = remote_file_name(&entry.name);
 
         if entry.kind == EntryKind::Directory {
-            let dest = unique_remote_path(&client, &remote_dir, &name).await?;
+            let dest = unique_remote_path(&client, &remote_dir, &name, cancel).await?;
             client.create_dir(&dest).await?;
             upload_tree(&client, vfs.as_ref(), local_path, &dest, progress, cancel).await?;
             return Ok(dest);
@@ -848,7 +895,7 @@ impl Core {
             &remote_dir,
             &name,
         );
-        let have = match client.metadata(&part).await {
+        let have = match metadata_cancellable(&client, &part, cancel).await {
             Ok(found) => found.size,
             Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => 0,
             Err(err) => return Err(err.into()),
@@ -865,7 +912,7 @@ impl Core {
                 .upload_reader_cancellable_from(reader, entry.size, &part, start, progress, &cancel)
                 .await?;
         }
-        let dest = unique_remote_path(&client, &remote_dir, &name).await?;
+        let dest = unique_remote_path(&client, &remote_dir, &name, cancel).await?;
         client.rename(&part, &dest).await?;
         Ok(dest)
     }
@@ -876,6 +923,14 @@ impl Core {
     /// bridge refuses same-host traffic, a VPN route is down. So every
     /// address is probed and the first peer that answers wins.
     async fn client_for(&self, fingerprint: &str) -> Result<PeerClient, CoreError> {
+        self.client_for_cancellable(fingerprint, None).await
+    }
+
+    async fn client_for_cancellable(
+        &self,
+        fingerprint: &str,
+        cancel: Option<&Cancel>,
+    ) -> Result<PeerClient, CoreError> {
         let devices = self.devices().await;
         let device = devices
             .into_iter()
@@ -884,7 +939,16 @@ impl Core {
         let mut last_error: Option<ClientError> = None;
         for address in &device.addresses {
             let client = PeerClient::new(*address, device.info.port);
-            match tokio::time::timeout(CLIENT_PROBE_TIMEOUT, client.info()).await {
+            let probe = tokio::time::timeout(CLIENT_PROBE_TIMEOUT, client.info());
+            let result = match cancel {
+                Some(cancel) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ClientError::Cancelled.into()),
+                    result = probe => result,
+                },
+                None => probe.await,
+            };
+            match result {
                 Ok(Ok(_)) => return Ok(client),
                 Ok(Err(err)) => last_error = Some(err),
                 Err(_) => {
@@ -964,13 +1028,20 @@ fn load_or_create_identity(dir: &Path) -> Result<Identity, CoreError> {
     Ok(identity)
 }
 
-fn load_config(dir: &Path) -> Option<Config> {
-    let path = dir.join(CONFIG_FILE);
-    let text = std::fs::read_to_string(&path).ok().or_else(|| {
-        // Upgrade path from older builds that stored `config.json`.
-        std::fs::read_to_string(dir.join(LEGACY_CONFIG_FILE)).ok()
-    })?;
-    let raw: RawConfig = serde_json::from_str(&text).ok()?;
+fn load_config(dir: &Path) -> Result<Option<Config>, CoreError> {
+    let text = match std::fs::read_to_string(dir.join(CONFIG_FILE)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Upgrade path from older builds that stored `config.json`.
+            match std::fs::read_to_string(dir.join(LEGACY_CONFIG_FILE)) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let raw: RawConfig = serde_json::from_str(&text)?;
     let mut config = Config {
         alias: raw.alias,
         shares: raw.shares,
@@ -996,12 +1067,34 @@ fn load_config(dir: &Path) -> Option<Config> {
             .shares
             .push(SharedFolder::new(raw.shared_root, access));
     }
-    Some(config)
+    Ok(Some(config))
 }
 
+/// Write JSON atomically: a crash mid-write must never leave a truncated
+/// config that the next start would mistake for "missing" and overwrite.
 fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
     let text = serde_json::to_string_pretty(value)?;
-    std::fs::write(path, text)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("filink");
+    let tmp = parent.join(format!(".{stem}.{}.tmp", Uuid::new_v4().simple()));
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -1057,6 +1150,23 @@ fn remote_file_name(local_name: &str) -> String {
     match cleaned.as_str() {
         "" | "." | ".." => "file".to_string(),
         _ => cleaned,
+    }
+}
+
+/// `PeerClient::metadata` that wakes up as soon as the transfer is cancelled,
+/// even while the peer is slow to answer the control request.
+async fn metadata_cancellable(
+    client: &PeerClient,
+    path: &str,
+    cancel: Option<&Cancel>,
+) -> Result<FileEntry, ClientError> {
+    match cancel {
+        Some(cancel) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ClientError::Cancelled),
+            result = client.metadata(path) => result,
+        },
+        None => client.metadata(path).await,
     }
 }
 
@@ -1335,7 +1445,7 @@ async fn upload_tree(
             }
             let name = remote_file_name(&entry.name);
             if entry.kind == EntryKind::Directory {
-                let dest = unique_remote_path(client, &remote_dir, &name).await?;
+                let dest = unique_remote_path(client, &remote_dir, &name, cancel).await?;
                 client.create_dir(&dest).await?;
                 queue.push_back((entry.path, dest));
                 continue;
@@ -1362,8 +1472,12 @@ async fn upload_tree(
 /// Whether the peer has an entry at `path`. A 404 is a plain "no"; anything
 /// else (unreachable peer, 403, …) is a real error and must not be mistaken for
 /// a free name.
-async fn remote_exists(client: &PeerClient, path: &str) -> Result<bool, CoreError> {
-    match client.metadata(path).await {
+async fn remote_exists(
+    client: &PeerClient,
+    path: &str,
+    cancel: Option<&Cancel>,
+) -> Result<bool, CoreError> {
+    match metadata_cancellable(client, path, cancel).await {
         Ok(_) => Ok(true),
         Err(ClientError::Api { status, .. }) if status.as_u16() == 404 => Ok(false),
         Err(err) => Err(err.into()),
@@ -1376,9 +1490,10 @@ async fn unique_remote_path(
     client: &PeerClient,
     dir: &str,
     name: &str,
+    cancel: Option<&Cancel>,
 ) -> Result<String, CoreError> {
     let candidate = child_path(dir, name);
-    if !remote_exists(client, &candidate).await? {
+    if !remote_exists(client, &candidate, cancel).await? {
         return Ok(candidate);
     }
 
@@ -1392,7 +1507,7 @@ async fn unique_remote_path(
             None => format!("{stem} ({index})"),
         };
         let candidate = child_path(dir, &file_name);
-        if !remote_exists(client, &candidate).await? {
+        if !remote_exists(client, &candidate, cancel).await? {
             return Ok(candidate);
         }
     }
@@ -1501,6 +1616,58 @@ mod tests {
         reopened.set_close_to_tray(false).unwrap();
         let reopened = Core::new(&dir).unwrap();
         assert!(!reopened.config().close_to_tray);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_before_defaults_replace_it() {
+        let dir = std::env::temp_dir().join(format!("filink-core-corrupt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = "{\"alias\":\"Broken\", \"shares\": [";
+        std::fs::write(dir.join(CONFIG_FILE), broken).unwrap();
+
+        let core = Core::new(&dir).unwrap();
+        assert_eq!(core.config().shares.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(format!("{CONFIG_FILE}.corrupt"))).unwrap(),
+            broken,
+            "the unreadable config must be kept for inspection"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_set_shares_leaves_config_untouched() {
+        let dir = std::env::temp_dir().join(format!("filink-core-badshare-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = Core::new(&dir).unwrap();
+        let before = std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        let shares_before = core.config().shares;
+
+        // A regular file cannot be used as a shared directory.
+        let not_a_dir = dir.join("file-not-dir");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let err = core
+            .set_shares(vec![SharedFolder::new(&not_a_dir, ShareAccess::ReadWrite)])
+            .await
+            .expect_err("sharing a file must fail");
+        assert!(matches!(err, CoreError::Io(_) | CoreError::Vfs(_)), "unexpected error: {err}");
+        assert_eq!(core.config().shares, shares_before);
+        assert_eq!(std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn capabilities_reflect_writable_shares() {
+        let dir = std::env::temp_dir().join(format!("filink-core-caps-{}", Uuid::new_v4()));
+        let share = dir.join("share");
+        std::fs::create_dir_all(&share).unwrap();
+        let core = Core::new(dir.join("config")).unwrap();
+        assert!(core.device_info().capabilities.upload);
+        core.set_share(share.clone(), false).await.unwrap();
+        assert!(!core.device_info().capabilities.upload);
+        core.set_share(share, true).await.unwrap();
+        assert!(core.device_info().capabilities.upload);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

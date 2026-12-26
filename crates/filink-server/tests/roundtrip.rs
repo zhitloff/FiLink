@@ -62,6 +62,19 @@ async fn browses_downloads_and_uploads() {
     assert_eq!(written, 11);
     assert_eq!(std::fs::read(&destination).unwrap(), b"hello world");
 
+    // A range starting past EOF is refused with 416 and reported by the
+    // client as "restart from zero" rather than a silent full download.
+    let mut sink = tokio::io::sink();
+    let cancel = filink_client::Cancel::default();
+    let err = client
+        .download_to_range("/hello.txt", &mut sink, 100, Some(11), None, &cancel)
+        .await
+        .expect_err("offset past EOF must be rejected");
+    assert!(
+        matches!(err, filink_client::ClientError::RangeNotSupported),
+        "expected RangeNotSupported, got: {err}"
+    );
+
     let upload_source = download_dir.join("upload.txt");
     std::fs::write(&upload_source, b"from the client").unwrap();
     client.upload(&upload_source, "/uploaded.txt", None).await.unwrap();

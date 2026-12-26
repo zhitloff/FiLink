@@ -417,6 +417,9 @@ struct State {
     autostart: bool,
     /// True while the login-item status query/update runs in the background.
     autostart_busy: bool,
+    /// Set as soon as the user toggles autostart, so a slow initial status
+    /// query cannot overwrite the newer state.
+    autostart_user_touched: bool,
 
     /// Tray icon handle; dropping it removes the icon, so it lives with the state.
     _tray: Option<Tray>,
@@ -436,6 +439,11 @@ struct State {
 
     /// Set by headless demo scenes: `setup` then skips the network worker.
     demo: bool,
+    /// Latest browse request id sent to the worker. Responses carry the same
+    /// id so a late listing from an older folder/device can be ignored.
+    local_pending_request: Option<u64>,
+    remote_pending_request: Option<u64>,
+    request_seq: u64,
 
     service: Option<Service>,
     handle: Option<AppHandle<State>>,
@@ -467,6 +475,7 @@ impl State {
             native_scheme: None,
             autostart: false,
             autostart_busy: false,
+            autostart_user_touched: false,
             _tray: None,
             tray_available: false,
             close_to_tray: false,
@@ -475,6 +484,9 @@ impl State {
             confirm_delete: None,
             focus_list: None,
             demo: false,
+            local_pending_request: None,
+            remote_pending_request: None,
+            request_seq: 0,
             service: None,
             handle: None,
         }
@@ -484,6 +496,30 @@ impl State {
         if let Some(service) = &self.service {
             service.send(command);
         }
+    }
+
+    fn next_request_id(&mut self) -> u64 {
+        self.request_seq += 1;
+        self.request_seq
+    }
+
+    fn browse_local_request(&mut self, path: &str) {
+        let request_id = self.next_request_id();
+        self.local_pending_request = Some(request_id);
+        self.send(Command::BrowseLocal {
+            request_id,
+            path: path.to_string(),
+        });
+    }
+
+    fn browse_remote_request(&mut self, fingerprint: &str, path: &str) {
+        let request_id = self.next_request_id();
+        self.remote_pending_request = Some(request_id);
+        self.send(Command::BrowsePeer {
+            request_id,
+            fingerprint: fingerprint.to_string(),
+            path: path.to_string(),
+        });
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) {
@@ -505,7 +541,8 @@ impl State {
 
     fn refresh(&mut self) {
         self.send(Command::Rescan);
-        self.send(Command::BrowseLocal { path: self.local.path.clone() });
+        let path = self.local.path.clone();
+        self.browse_local_request(&path);
     }
 
     /// Drain everything the worker has sent so far. Returns whether anything
@@ -535,18 +572,17 @@ impl State {
         if self.selected_device.as_deref() == Some(fingerprint) {
             return;
         }
-        self.selected_device = Some(fingerprint.to_string());
+        let fingerprint = fingerprint.to_string();
+        self.selected_device = Some(fingerprint.clone());
         self.remote = Pane { path: "/".into(), loading: true, ..Pane::default() };
-        self.send(Command::BrowsePeer {
-            fingerprint: fingerprint.to_string(),
-            path: "/".into(),
-        });
+        self.browse_remote_request(&fingerprint, "/");
         self.mobile_tab = MobileTab::Remote;
         self.active_side = OpSide::Remote;
     }
 
     fn leave_device(&mut self) {
         self.selected_device = None;
+        self.remote_pending_request = None;
         self.remote = Pane { path: "/".into(), ..Pane::default() };
     }
 
@@ -594,7 +630,7 @@ impl State {
 
     fn load_local(&mut self, path: &str) {
         self.local.loading = true;
-        self.send(Command::BrowseLocal { path: path.to_string() });
+        self.browse_local_request(path);
     }
 
     /// Open a shared physical directory in the local panel by converting it to
@@ -617,7 +653,7 @@ impl State {
     fn load_remote(&mut self, path: &str) {
         let Some(fp) = self.selected_device.clone() else { return };
         self.remote.loading = true;
-        self.send(Command::BrowsePeer { fingerprint: fp, path: path.to_string() });
+        self.browse_remote_request(&fp, path);
     }
 
     fn local_back(&mut self) {
@@ -1078,11 +1114,11 @@ impl State {
     fn reload_panes(&mut self) {
         let local_path = self.local.path.clone();
         self.local.loading = true;
-        self.send(Command::BrowseLocal { path: local_path });
+        self.browse_local_request(&local_path);
         if let Some(fp) = self.selected_device.clone() {
             let remote_path = self.remote.path.clone();
             self.remote.loading = true;
-            self.send(Command::BrowsePeer { fingerprint: fp, path: remote_path });
+            self.browse_remote_request(&fp, &remote_path);
         }
     }
 
@@ -1147,7 +1183,7 @@ impl State {
                     self.selected_device = self.devices.first().map(|d| d.info.fingerprint.clone());
                     if let Some(fp) = self.selected_device.clone() {
                         self.remote = Pane { path: "/".into(), loading: true, ..Pane::default() };
-                        self.send(Command::BrowsePeer { fingerprint: fp, path: "/".into() });
+                        self.browse_remote_request(&fp, "/");
                     }
                 }
             }
@@ -1217,10 +1253,9 @@ impl State {
             }
             Direction::Upload => {
                 if let Some(fp) = self.selected_device.clone() {
-                    self.send(Command::BrowsePeer {
-                        fingerprint: fp,
-                        path: self.remote.path.clone(),
-                    });
+                    let remote_path = self.remote.path.clone();
+                    self.remote.loading = true;
+                    self.browse_remote_request(&fp, &remote_path);
                 }
                 self.toast(format!("Отправлено: {path}"), false);
             }
@@ -1303,7 +1338,7 @@ impl State {
                     if self.selected_device.is_some() {
                         self.remote = Pane { path: "/".into(), loading: true, ..Pane::default() };
                         if let Some(fp) = self.selected_device.clone() {
-                            self.send(Command::BrowsePeer { fingerprint: fp, path: "/".into() });
+                            self.browse_remote_request(&fp, "/");
                         }
                     }
                 }
@@ -1313,44 +1348,66 @@ impl State {
                 self.status = Some(status);
             }
             Response::Server(Err(err)) => self.toast(err, true),
-            Response::Local(Ok(page)) => {
-                let changed_dir = self.local.path != page.path;
-                let opened = page.path.clone();
-                self.local.path = page.path;
-                self.local.parent = page.parent;
-                self.local.total = page.total;
-                self.local.entries = page.entries;
-                if changed_dir {
-                    self.local.select_top(self.show_hidden);
-                    self.focus_list = Some(Panel::Local);
-                    // Remember the host's last opened directory in filink.json.
-                    self.send(Command::SetLastLocalPath { path: opened });
+            Response::Local { request_id, result } => {
+                if request_id != 0 && self.local_pending_request != Some(request_id) {
+                    tracing::debug!(request_id, "ignoring stale local listing");
                 } else {
-                    self.local.prune_selection(self.show_hidden);
+                    if request_id != 0 {
+                        self.local_pending_request = None;
+                    }
+                    match result {
+                        Ok(page) => {
+                            let changed_dir = self.local.path != page.path;
+                            let opened = page.path.clone();
+                            self.local.path = page.path;
+                            self.local.parent = page.parent;
+                            self.local.total = page.total;
+                            self.local.entries = page.entries;
+                            if changed_dir {
+                                self.local.select_top(self.show_hidden);
+                                self.focus_list = Some(Panel::Local);
+                                // Remember the host's last opened directory in filink.json.
+                                self.send(Command::SetLastLocalPath { path: opened });
+                            } else {
+                                self.local.prune_selection(self.show_hidden);
+                            }
+                            self.local.loading = false;
+                        }
+                        Err(err) => {
+                            self.local.loading = false;
+                            self.toast(format!("Не удалось прочитать каталог: {err}"), true);
+                        }
+                    }
                 }
-                self.local.loading = false;
             }
-            Response::Local(Err(err)) => {
-                self.local.loading = false;
-                self.toast(format!("Не удалось прочитать каталог: {err}"), true);
-            }
-            Response::Remote(Ok(page)) => {
-                let changed_dir = self.remote.path != page.path;
-                self.remote.path = page.path;
-                self.remote.parent = page.parent;
-                self.remote.total = page.total;
-                self.remote.entries = page.entries;
-                if changed_dir {
-                    self.remote.select_top(self.show_hidden);
-                    self.focus_list = Some(Panel::Remote);
+            Response::Remote { request_id, result } => {
+                if request_id != 0 && self.remote_pending_request != Some(request_id) {
+                    tracing::debug!(request_id, "ignoring stale remote listing");
                 } else {
-                    self.remote.clear_selection();
+                    if request_id != 0 {
+                        self.remote_pending_request = None;
+                    }
+                    match result {
+                        Ok(page) => {
+                            let changed_dir = self.remote.path != page.path;
+                            self.remote.path = page.path;
+                            self.remote.parent = page.parent;
+                            self.remote.total = page.total;
+                            self.remote.entries = page.entries;
+                            if changed_dir {
+                                self.remote.select_top(self.show_hidden);
+                                self.focus_list = Some(Panel::Remote);
+                            } else {
+                                self.remote.clear_selection();
+                            }
+                            self.remote.loading = false;
+                        }
+                        Err(err) => {
+                            self.remote.loading = false;
+                            self.toast(format!("Устройство не ответило: {err}"), true);
+                        }
+                    }
                 }
-                self.remote.loading = false;
-            }
-            Response::Remote(Err(err)) => {
-                self.remote.loading = false;
-                self.toast(format!("Устройство не ответило: {err}"), true);
             }
             Response::Transfer { id, outcome } => {
                 // Usually the core event already reported the result; these
@@ -1402,7 +1459,7 @@ impl State {
                         loading: true,
                         ..Pane::default()
                     };
-                    self.send(Command::BrowseLocal { path });
+                    self.browse_local_request(&path);
                 }
             }
             Response::Config(Err(err)) => self.toast(err, true),
@@ -1516,7 +1573,7 @@ fn setup(state: &mut State, _waker: rune::Waker) {
         std::thread::spawn(move || {
             let status = rune::login_item::status_with(&autostart_options());
             handle.update(move |s, _| {
-                if !s.autostart_busy {
+                if !s.autostart_busy && !s.autostart_user_touched {
                     s.autostart = status.is_enabled();
                 }
             });
@@ -3417,6 +3474,7 @@ fn toggle_autostart(s: &mut State) {
         return;
     }
     let enable = !s.autostart;
+    s.autostart_user_touched = true;
     if let Some(handle) = s.handle.clone() {
         s.autostart_busy = true;
         std::thread::spawn(move || {
@@ -4459,14 +4517,17 @@ mod tests {
         state.config_loaded = true;
         // Simulate the worker's reply after opening a directory; the command
         // is a no-op without a worker, but the pane still adopts the path.
-        state.handle_response(Response::Local(Ok(filink_protocol::BrowseResponse {
-            path: "/C/Users/Paul/Documents".into(),
-            parent: Some("/C/Users/Paul".into()),
-            entries: Vec::new(),
-            total: 0,
-            offset: 0,
-            limit: filink_protocol::DEFAULT_PAGE_SIZE,
-        })));
+        state.handle_response(Response::Local {
+            request_id: 0,
+            result: Ok(filink_protocol::BrowseResponse {
+                path: "/C/Users/Paul/Documents".into(),
+                parent: Some("/C/Users/Paul".into()),
+                entries: Vec::new(),
+                total: 0,
+                offset: 0,
+                limit: filink_protocol::DEFAULT_PAGE_SIZE,
+            }),
+        });
         assert_eq!(state.local.path, "/C/Users/Paul/Documents");
     }
 
@@ -4573,14 +4634,17 @@ mod tests {
         assert_eq!(rt.state.local.history_back.last().unwrap(), "/");
 
         rt.update(|s, _| {
-            s.handle_response(Response::Local(Ok(filink_protocol::BrowseResponse {
-                path: expected.clone(),
-                parent: None,
-                entries: Vec::new(),
-                total: 0,
-                offset: 0,
-                limit: filink_protocol::DEFAULT_PAGE_SIZE,
-            })));
+            s.handle_response(Response::Local {
+                request_id: 0,
+                result: Ok(filink_protocol::BrowseResponse {
+                    path: expected.clone(),
+                    parent: None,
+                    entries: Vec::new(),
+                    total: 0,
+                    offset: 0,
+                    limit: filink_protocol::DEFAULT_PAGE_SIZE,
+                }),
+            });
         });
         assert_eq!(rt.state.local.path, expected);
         assert!(!rt.state.local.loading);
@@ -4933,15 +4997,16 @@ mod tests {
         assert_eq!(state.local.history_back, vec!["/"]);
         assert!(state.local.history_forward.is_empty());
 
-        let page = |path: &str| {
-            Response::Local(Ok(filink_protocol::BrowseResponse {
+        let page = |path: &str| Response::Local {
+            request_id: 0,
+            result: Ok(filink_protocol::BrowseResponse {
                 path: path.into(),
                 parent: filink_protocol::parent_of(path),
                 entries: Vec::new(),
                 total: 0,
                 offset: 0,
                 limit: filink_protocol::DEFAULT_PAGE_SIZE,
-            }))
+            }),
         };
         state.handle_response(page("/Документы"));
         assert_eq!(state.local.path, "/Документы");
@@ -5115,15 +5180,16 @@ mod tests {
 
     #[test]
     fn entering_a_folder_leaves_focus_on_the_parent_row() {
-        let page = || {
-            Response::Local(Ok(filink_protocol::BrowseResponse {
+        let page = || Response::Local {
+            request_id: 0,
+            result: Ok(filink_protocol::BrowseResponse {
                 path: "/Документы".into(),
                 parent: Some("/".into()),
                 entries: Vec::new(),
                 total: 0,
                 offset: 0,
                 limit: filink_protocol::DEFAULT_PAGE_SIZE,
-            }))
+            }),
         };
         let enter_and_load = |rt: &mut Runtime<State>, response: Response| {
             rt.update(|s, tx| {
@@ -5173,14 +5239,17 @@ mod tests {
     fn remote_directory_change_selects_parent_row() {
         let mut state = State::new();
         seed_demo(&mut state);
-        state.handle_response(Response::Remote(Ok(filink_protocol::BrowseResponse {
-            path: "/Видео".into(),
-            parent: Some("/".into()),
-            entries: Vec::new(),
-            total: 0,
-            offset: 0,
-            limit: filink_protocol::DEFAULT_PAGE_SIZE,
-        })));
+        state.handle_response(Response::Remote {
+            request_id: 0,
+            result: Ok(filink_protocol::BrowseResponse {
+                path: "/Видео".into(),
+                parent: Some("/".into()),
+                entries: Vec::new(),
+                total: 0,
+                offset: 0,
+                limit: filink_protocol::DEFAULT_PAGE_SIZE,
+            }),
+        });
         assert_eq!(state.remote.path, "/Видео");
         assert!(state.remote.parent_selected);
         assert_eq!(state.remote.selected, None);
@@ -5421,14 +5490,17 @@ mod tests {
     #[test]
     fn transfer_status_transitions_are_deduplicated() {
         let mut state = State::new();
-        let response = |entries: Vec<FileEntry>| Response::Local(Ok(filink_protocol::BrowseResponse {
-            path: "/".into(),
-            parent: None,
-            entries,
-            total: 0,
-            offset: 0,
-            limit: 500,
-        }));
+        let response = |entries: Vec<FileEntry>| Response::Local {
+            request_id: 0,
+            result: Ok(filink_protocol::BrowseResponse {
+                path: "/".into(),
+                parent: None,
+                entries,
+                total: 0,
+                offset: 0,
+                limit: 500,
+            }),
+        };
 
         // Event path: queued -> active (progress) -> done (event), then the
         // duplicate worker response must not refresh the pane or toast again.
@@ -5589,8 +5661,7 @@ mod tests {
 
         // Local browse through the bridge: the host panel can open any folder
         // on the PC, including the private test directory.
-        state.local.loading = true;
-        state.send(Command::BrowseLocal { path: local_v.clone() });
+        state.load_local(&local_v);
         assert!(
             wait_until(
                 &mut state,
@@ -5613,7 +5684,7 @@ mod tests {
             // No multicast on this machine: the local part above still ran.
             state.send(Command::Stop);
             std::thread::sleep(Duration::from_millis(200));
-            let _ = peer.stop();
+            peer_rt.block_on(peer.stop());
             let _ = std::fs::remove_dir_all(&base);
             eprintln!(
                 "skipping peer part: multicast discovery unavailable (status: {:?}, devices seen: {}, last toast: {:?})",
@@ -5770,8 +5841,7 @@ mod tests {
         state.remote.selected = Some("/blob.bin".into());
         state.download_selected();
         let blob_id = state.transfers[0].id.clone();
-        state.local.loading = true;
-        state.send(Command::BrowseLocal { path: local_v.clone() });
+        state.load_local(&local_v);
         assert!(
             wait_until(&mut state, &mut |s| !s.local.loading, Duration::from_secs(5)),
             "local browse should answer while the transfer runs"
@@ -5808,8 +5878,7 @@ mod tests {
             "cancelled download left a partial blob.bin behind"
         );
         // The worker is still responsive after the cancel.
-        state.local.loading = true;
-        state.send(Command::BrowseLocal { path: local_v.clone() });
+        state.load_local(&local_v);
         assert!(
             wait_until(&mut state, &mut |s| !s.local.loading, Duration::from_secs(5)),
             "browse after cancel should answer"
@@ -5853,7 +5922,7 @@ mod tests {
 
         state.send(Command::Stop);
         std::thread::sleep(Duration::from_millis(200));
-        let _ = peer.stop();
+        peer_rt.block_on(peer.stop());
         drop(state);
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -85,13 +85,13 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Running discovery service. Dropping it does not stop the task; call
-/// [`Discovery::stop`].
+/// Running discovery service. Dropping it does not stop the task cleanly;
+/// call [`Discovery::shutdown`] (or [`Discovery::stop`]).
 pub struct Discovery {
     devices: Arc<Mutex<HashMap<String, DiscoveredDevice>>>,
     events: broadcast::Sender<DiscoveryEvent>,
     stop: watch::Sender<bool>,
-    task: JoinHandle<()>,
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Discovery {
@@ -120,15 +120,34 @@ impl Discovery {
 
             // Startup burst: solicit replies from everyone already online.
             for _ in 0..config.startup_burst.max(1) {
-                send_announcement(&socket, &control, &egress, destination, &me, true, None).await;
+                send_announcement(
+                    &socket,
+                    &control,
+                    &egress,
+                    destination,
+                    &me,
+                    AnnounceMode::Solicit,
+                    None,
+                )
+                .await;
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
 
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
-                        send_announcement(&socket, &control, &egress, destination, &me, false, None)
-                            .await;
+                        // Say goodbye so peers drop us immediately instead of
+                        // waiting for their TTL to expire.
+                        send_announcement(
+                            &socket,
+                            &control,
+                            &egress,
+                            destination,
+                            &me,
+                            AnnounceMode::Goodbye,
+                            None,
+                        )
+                        .await;
                         break;
                     }
                     received = socket.recv_from(&mut buffer) => {
@@ -145,30 +164,7 @@ impl Discovery {
                             continue;
                         }
 
-                        let device = DiscoveredDevice {
-                            addresses: vec![from.ip()],
-                            last_seen: now_ms(),
-                            info: info.clone(),
-                        };
-                        let mut updated: Option<DiscoveredDevice> = None;
-                        let mut inserted: Option<DiscoveredDevice> = None;
-                        {
-                            let mut guard = state.lock().unwrap();
-                            if let Some(existing) = guard.get_mut(&info.fingerprint) {
-                                existing.last_seen = device.last_seen;
-                                if !existing.addresses.contains(&from.ip()) {
-                                    existing.addresses.push(from.ip());
-                                }
-                                updated = Some(existing.clone());
-                            } else {
-                                guard.insert(info.fingerprint.clone(), device.clone());
-                                inserted = Some(device);
-                            }
-                        }
-                        if let Some(device) = updated {
-                            let _ = emitter.send(DiscoveryEvent::Found(device));
-                        }
-                        if let Some(device) = inserted {
+                        if let Some(device) = record_sighting(&state, info, from.ip(), now_ms()) {
                             tracing::info!(alias = %device.info.alias, addr = %from.ip(), "peer discovered");
                             let _ = emitter.send(DiscoveryEvent::Found(device));
                         }
@@ -185,15 +181,23 @@ impl Discovery {
                                 &egress,
                                 destination,
                                 &me,
-                                false,
+                                AnnounceMode::Reply,
                                 Some(from),
                             )
                             .await;
                         }
                     }
                     _ = ticker.tick() => {
-                        send_announcement(&socket, &control, &egress, destination, &me, false, None)
-                            .await;
+                        send_announcement(
+                            &socket,
+                            &control,
+                            &egress,
+                            destination,
+                            &me,
+                            AnnounceMode::Heartbeat,
+                            None,
+                        )
+                        .await;
                         expire_devices(&state, &emitter, config.ttl);
                     }
                 }
@@ -204,7 +208,7 @@ impl Discovery {
             devices,
             events,
             stop: stop_tx,
-            task,
+            task: Mutex::new(Some(task)),
         })
     }
 
@@ -225,17 +229,72 @@ impl Discovery {
         self.events.subscribe()
     }
 
-    /// Ask the loop to say goodbye and stop.
+    /// Ask the loop to say goodbye and stop. The goodbye packet is sent by
+    /// the background task; use [`Discovery::shutdown`] to wait for it.
     pub fn stop(&self) {
         let _ = self.stop.send(true);
-        self.task.abort();
+    }
+
+    /// Say goodbye and wait briefly for the background task to finish, so
+    /// peers remove this device immediately instead of waiting for the TTL.
+    pub async fn shutdown(&self) {
+        let _ = self.stop.send(true);
+        let task = self.task.lock().unwrap().take();
+        if let Some(mut task) = task
+            && tokio::time::timeout(Duration::from_millis(500), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+        }
     }
 }
 
 impl Drop for Discovery {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop.send(true);
+        if let Ok(mut guard) = self.task.lock()
+            && let Some(task) = guard.take()
+        {
+            task.abort();
+        }
     }
+}
+
+/// Record a sighting of `info` from `ip`. Returns the device when the UI
+/// should be notified: a newly discovered peer or one whose advertised info /
+/// address set changed. Plain heartbeats only refresh `last_seen` so they do
+/// not cause needless UI churn.
+fn record_sighting(
+    state: &Mutex<HashMap<String, DiscoveredDevice>>,
+    info: DeviceInfo,
+    ip: IpAddr,
+    now: u64,
+) -> Option<DiscoveredDevice> {
+    let mut guard = state.lock().unwrap();
+    if let Some(existing) = guard.get_mut(&info.fingerprint) {
+        let mut changed = false;
+        if existing.info != info {
+            existing.info = info;
+            changed = true;
+        }
+        if !existing.addresses.contains(&ip) {
+            existing.addresses.push(ip);
+            changed = true;
+        }
+        existing.last_seen = now;
+        if changed {
+            return Some(existing.clone());
+        }
+        return None;
+    }
+    let device = DiscoveredDevice {
+        addresses: vec![ip],
+        last_seen: now,
+        info: info.clone(),
+    };
+    guard.insert(info.fingerprint.clone(), device.clone());
+    Some(device)
 }
 
 /// Send one announcement out of every interface.
@@ -245,19 +304,33 @@ impl Drop for Discovery {
 /// any other interface would never hear us. Selecting the egress interface per
 /// datagram keeps discovery working on multi-homed machines. A copy is also
 /// broadcast on each subnet, which works on networks that filter multicast.
+#[derive(Debug, Clone, Copy)]
+enum AnnounceMode {
+    /// Ask peers to answer so we learn about everyone online.
+    Solicit,
+    /// Periodic presence packet; nobody replies.
+    Heartbeat,
+    /// Answer to a solicitation (multicast plus direct unicast).
+    Reply,
+    /// Leave immediately: peers remove us without waiting for the TTL.
+    Goodbye,
+}
+
 async fn send_announcement(
     socket: &UdpSocket,
     control: &Socket,
     egress: &Egress,
     destination: SocketAddr,
     me: &DeviceInfo,
-    announce: bool,
+    mode: AnnounceMode,
     direct: Option<SocketAddr>,
 ) {
+    let announce = matches!(mode, AnnounceMode::Solicit);
+    let goodbye = matches!(mode, AnnounceMode::Goodbye);
     let message = Announcement {
         info: me.clone(),
         announce,
-        goodbye: false,
+        goodbye,
     };
     let bytes = match serde_json::to_vec(&message) {
         Ok(bytes) => bytes,
@@ -431,4 +504,45 @@ fn ipv4_interfaces() -> Vec<Interface> {
     interfaces.sort_by_key(|interface| interface.ip);
     interfaces.dedup_by_key(|interface| interface.ip);
     interfaces
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(alias: &str, fingerprint: &str) -> DeviceInfo {
+        DeviceInfo {
+            alias: alias.to_string(),
+            version: "0.1".into(),
+            device_model: None,
+            device_type: filink_protocol::DeviceType::Desktop,
+            fingerprint: fingerprint.to_string(),
+            port: 53317,
+            protocol: "http".into(),
+            capabilities: Default::default(),
+        }
+    }
+
+    #[test]
+    fn sightings_update_advertised_info_and_addresses() {
+        let state = Mutex::new(HashMap::new());
+        let ip: IpAddr = "192.168.1.10".parse().unwrap();
+
+        let first = record_sighting(&state, device("Old", "fp-1"), ip, 100).unwrap();
+        assert_eq!(first.info.alias, "Old");
+
+        // A plain heartbeat does not notify the UI but refreshes last_seen.
+        assert!(record_sighting(&state, device("Old", "fp-1"), ip, 200).is_none());
+        assert_eq!(state.lock().unwrap()["fp-1"].last_seen, 200);
+
+        // A renamed device is propagated even while it keeps heartbeating.
+        let renamed = record_sighting(&state, device("New", "fp-1"), ip, 300).unwrap();
+        assert_eq!(renamed.info.alias, "New");
+        assert_eq!(state.lock().unwrap()["fp-1"].info.alias, "New");
+
+        // A second address is appended and reported.
+        let ip2: IpAddr = "10.0.0.5".parse().unwrap();
+        let more = record_sighting(&state, device("New", "fp-1"), ip2, 400).unwrap();
+        assert_eq!(more.addresses, vec![ip, ip2]);
+    }
 }

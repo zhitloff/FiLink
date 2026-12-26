@@ -16,7 +16,7 @@ use filink_protocol::{
 };
 use tokio::io::AsyncSeekExt;
 
-use crate::local::{entry_from_metadata, map_io, modified_ms};
+use crate::local::{entry_from_metadata, map_io, remove_dir_if_empty_or_staging};
 use crate::{ReadHandle, RootEntry, Vfs, VfsError, WriteHandle};
 
 const PARTS_DIR: &str = "/.filink-parts";
@@ -412,7 +412,7 @@ impl Vfs for SystemVfs {
         }
         let metadata = tokio::fs::symlink_metadata(&target).await.map_err(map_io)?;
         if metadata.is_dir() {
-            tokio::fs::remove_dir(&target).await.map_err(map_io)
+            remove_dir_if_empty_or_staging(&target).await.map_err(map_io)
         } else {
             tokio::fs::remove_file(&target).await.map_err(map_io)
         }

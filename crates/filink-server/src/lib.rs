@@ -184,9 +184,12 @@ async fn download(
 
     let size = entry.size;
     let range = parse_range(&headers, size);
-    let (start, end) = match range {
-        Some(bounds) => bounds,
-        None => (0, size.saturating_sub(1)),
+    let (start, end, partial) = match range {
+        ParsedRange::Bounds(start, end) => (start, end, true),
+        ParsedRange::Unsatisfiable => {
+            return Err(ApiError::range_not_satisfiable(size));
+        }
+        ParsedRange::None => (0, size.saturating_sub(1), false),
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
 
@@ -202,7 +205,7 @@ async fn download(
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, length.to_string());
 
-    if range.is_some() {
+    if partial {
         builder = builder
             .status(StatusCode::PARTIAL_CONTENT)
             .header(
@@ -221,6 +224,19 @@ async fn upload(
     Query(query): Query<PathQuery>,
     body: Body,
 ) -> Result<Json<UploadResult>, ApiError> {
+    if query.offset > 0 {
+        // A resumed upload must append inside the existing staging part, not
+        // seek past its end (which would create zero-filled holes).
+        let existing = service.vfs.metadata(&query.path).await?;
+        if existing.kind == EntryKind::Directory {
+            return Err(ApiError::bad_request("path is a directory"));
+        }
+        if query.offset > existing.size {
+            return Err(ApiError::bad_request(
+                "upload offset is beyond the end of the existing file",
+            ));
+        }
+    }
     let mut writer = service.vfs.open_write(&query.path, query.offset).await?;
     let mut stream = body.into_data_stream();
     let mut written = 0u64;
@@ -290,28 +306,57 @@ async fn delete(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `bytes=start-end` with either side optional.
-fn parse_range(headers: &HeaderMap, size: u64) -> Option<(u64, u64)> {
-    if size == 0 {
-        return None;
-    }
-    let value = headers.get(header::RANGE)?.to_str().ok()?;
-    let spec = value.strip_prefix("bytes=")?;
-    let (start_text, end_text) = spec.split_once('-')?;
-    let start: u64 = if start_text.trim().is_empty() {
-        0
-    } else {
-        start_text.trim().parse().ok()?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedRange {
+    /// No `Range` header, or a malformed/unsupported one that may be ignored.
+    None,
+    Bounds(u64, u64),
+    Unsatisfiable,
+}
+
+/// Parse a single `bytes=` range: `start-end`, `start-` or the suffix form
+/// `-last_n`. Follows RFC 9110 closely enough to reject impossible ranges and
+/// to treat `bytes=-N` as the last N bytes instead of the first N+1.
+fn parse_range(headers: &HeaderMap, size: u64) -> ParsedRange {
+    let Some(value) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) else {
+        return ParsedRange::None;
     };
-    let end: u64 = if end_text.trim().is_empty() {
-        size - 1
-    } else {
-        end_text.trim().parse().ok()?
+    let Some(spec) = value.trim().strip_prefix("bytes=") else {
+        return ParsedRange::None;
     };
-    if start > end || start >= size {
-        return None;
+    let Some((start_text, end_text)) = spec.split_once('-') else {
+        return ParsedRange::None;
+    };
+    let start_text = start_text.trim();
+    let end_text = end_text.trim();
+
+    if start_text.is_empty() {
+        // Suffix range: the last N bytes of the representation.
+        let Ok(suffix) = end_text.parse::<u64>() else {
+            return ParsedRange::None;
+        };
+        if suffix == 0 || size == 0 {
+            return ParsedRange::Unsatisfiable;
+        }
+        let start = size.saturating_sub(suffix);
+        return ParsedRange::Bounds(start, size - 1);
     }
-    Some((start, end.min(size - 1)))
+
+    let Ok(start) = start_text.parse::<u64>() else {
+        return ParsedRange::None;
+    };
+    let end = if end_text.is_empty() {
+        size.saturating_sub(1)
+    } else {
+        match end_text.parse::<u64>() {
+            Ok(end) => end,
+            Err(_) => return ParsedRange::None,
+        }
+    };
+    if size == 0 || start > end || start >= size {
+        return ParsedRange::Unsatisfiable;
+    }
+    ParsedRange::Bounds(start, end.min(size - 1))
 }
 
 #[derive(Debug)]
@@ -335,6 +380,14 @@ impl ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             code: "internal",
             message: message.into(),
+        }
+    }
+
+    fn range_not_satisfiable(size: u64) -> Self {
+        Self {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            code: "range_not_satisfiable",
+            message: format!("requested range is not satisfiable (size {size})"),
         }
     }
 }
@@ -389,14 +442,28 @@ mod tests {
     #[test]
     fn parses_ranges() {
         let mut headers = HeaderMap::new();
+        assert_eq!(parse_range(&headers, 1000), ParsedRange::None);
+
         headers.insert(header::RANGE, "bytes=0-99".parse().unwrap());
-        assert_eq!(parse_range(&headers, 1000), Some((0, 99)));
-        assert_eq!(parse_range(&headers, 0), None);
+        assert_eq!(parse_range(&headers, 1000), ParsedRange::Bounds(0, 99));
+        assert_eq!(parse_range(&headers, 0), ParsedRange::Unsatisfiable);
 
         headers.insert(header::RANGE, "bytes=500-".parse().unwrap());
-        assert_eq!(parse_range(&headers, 1000), Some((500, 999)));
+        assert_eq!(parse_range(&headers, 1000), ParsedRange::Bounds(500, 999));
+
+        // Suffix range: the last N bytes.
+        headers.insert(header::RANGE, "bytes=-100".parse().unwrap());
+        assert_eq!(parse_range(&headers, 1000), ParsedRange::Bounds(900, 999));
+        headers.insert(header::RANGE, "bytes=-5000".parse().unwrap());
+        assert_eq!(parse_range(&headers, 1000), ParsedRange::Bounds(0, 999));
+
+        // Impossible ranges are answered with 416 by the handler.
+        headers.insert(header::RANGE, "bytes=2000-".parse().unwrap());
+        assert_eq!(parse_range(&headers, 1000), ParsedRange::Unsatisfiable);
+        headers.insert(header::RANGE, "bytes=500-100".parse().unwrap());
+        assert_eq!(parse_range(&headers, 1000), ParsedRange::Unsatisfiable);
 
         headers.insert(header::RANGE, "garbage".parse().unwrap());
-        assert_eq!(parse_range(&headers, 1000), None);
+        assert_eq!(parse_range(&headers, 1000), ParsedRange::None);
     }
 }

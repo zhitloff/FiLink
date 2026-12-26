@@ -69,7 +69,7 @@ impl Default for Capabilities {
 }
 
 /// Identity advertised by a device, both in discovery and through `/info`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
     pub alias: String,

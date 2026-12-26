@@ -24,6 +24,12 @@ pub type ProgressFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
 /// on a progress bar forever, with the invoke never resolving.
 const STALL_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Upper bound for a non-streaming request (`/info`, `/browse`, `/stat`,
+/// `/mkdir`, `/rename`, `/delete`). Without it a peer that accepts the TCP
+/// connection but never answers hangs the calling UI command or transfer
+/// forever. Streaming transfers use [`STALL_TIMEOUT`] instead.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Cooperative cancellation flag for an in-flight transfer. Clones share one
 /// token; a default (`Cancel::default()`) value is never cancelled, so
 /// callers that do not care about cancellation can ignore it.
@@ -111,7 +117,12 @@ impl PeerClient {
     }
 
     pub async fn info(&self) -> Result<DeviceInfo, ClientError> {
-        let response = self.http.get(self.url("/info")).send().await?;
+        let response = self
+            .http
+            .get(self.url("/info"))
+            .timeout(CONTROL_TIMEOUT)
+            .send()
+            .await?;
         into_json(response).await
     }
 
@@ -121,6 +132,7 @@ impl PeerClient {
             .http
             .post(self.url("/register"))
             .json(me)
+            .timeout(CONTROL_TIMEOUT)
             .send()
             .await?;
         into_json(response).await
@@ -141,6 +153,7 @@ impl PeerClient {
             .http
             .post(self.url("/browse"))
             .json(&request)
+            .timeout(CONTROL_TIMEOUT)
             .send()
             .await?;
         into_json(response).await
@@ -151,6 +164,7 @@ impl PeerClient {
             .http
             .get(self.url("/stat"))
             .query(&[("path", path)])
+            .timeout(CONTROL_TIMEOUT)
             .send()
             .await?;
         into_json(response).await
@@ -163,6 +177,7 @@ impl PeerClient {
             .json(&MkdirRequest {
                 path: path.to_string(),
             })
+            .timeout(CONTROL_TIMEOUT)
             .send()
             .await?;
         ensure_ok(response).await?;
@@ -177,6 +192,7 @@ impl PeerClient {
                 from: from.to_string(),
                 to: to.to_string(),
             })
+            .timeout(CONTROL_TIMEOUT)
             .send()
             .await?;
         ensure_ok(response).await?;
@@ -190,6 +206,7 @@ impl PeerClient {
             .json(&DeleteRequest {
                 path: path.to_string(),
             })
+            .timeout(CONTROL_TIMEOUT)
             .send()
             .await?;
         ensure_ok(response).await?;
