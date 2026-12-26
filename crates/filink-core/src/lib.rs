@@ -1128,6 +1128,82 @@ fn upload_part_path(
     child_path(remote_dir, &format!(".filink-up-{hash:016x}.part"))
 }
 
+/// Shared progress for a whole directory transfer. Every file reports its
+/// bytes relative to the cumulative tree total, so finishing the first file
+/// never looks like 100 % of the folder.
+struct TreeProgress {
+    progress: Option<ProgressFn>,
+    total: u64,
+    completed: u64,
+}
+
+impl TreeProgress {
+    fn new(progress: Option<ProgressFn>, total: u64) -> Self {
+        Self {
+            progress,
+            total,
+            completed: 0,
+        }
+    }
+
+    /// Progress callback for the current file: `(done, total)` is the file's
+    /// own scale and is lifted into `(completed + done, tree_total)`.
+    fn file_callback(&self) -> Option<ProgressFn> {
+        let progress = self.progress.clone()?;
+        let base = self.completed;
+        let total = self.total;
+        Some(Arc::new(move |done: u64, _file_total: u64| {
+            let aggregate = base.saturating_add(done).min(total);
+            progress(aggregate, total);
+        }))
+    }
+
+    /// Account for a finished (or skipped) file and emit the new cumulative
+    /// value. This also covers files whose bytes were all already staged.
+    fn file_finished(&mut self, size: u64) {
+        self.completed = self.completed.saturating_add(size).min(self.total);
+        if let Some(progress) = &self.progress {
+            progress(self.completed, self.total);
+        }
+    }
+}
+
+/// Total size of every file under a remote directory, used to report one
+/// cumulative progress bar for a folder copy.
+async fn remote_tree_size(client: &PeerClient, root: &str) -> Result<u64, CoreError> {
+    let mut total = 0u64;
+    let mut queue = VecDeque::new();
+    queue.push_back(root.to_string());
+    while let Some(dir) = queue.pop_front() {
+        for entry in remote_entries(client, &dir).await? {
+            if entry.kind == EntryKind::Directory {
+                queue.push_back(entry.path);
+            } else {
+                total = total.saturating_add(entry.size);
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// Total size of every file under a local directory, used to report one
+/// cumulative progress bar for a folder upload.
+async fn local_tree_size(vfs: &dyn Vfs, root: &str) -> Result<u64, CoreError> {
+    let mut total = 0u64;
+    let mut queue = VecDeque::new();
+    queue.push_back(root.to_string());
+    while let Some(dir) = queue.pop_front() {
+        for entry in local_entries(vfs, &dir).await? {
+            if entry.kind == EntryKind::Directory {
+                queue.push_back(entry.path);
+            } else {
+                total = total.saturating_add(entry.size);
+            }
+        }
+    }
+    Ok(total)
+}
+
 /// Download one remote file into `dest_dir` through its staging part. Bytes
 /// left by an earlier attempt are kept: the tail is fetched with a `Range`
 /// request and appended, then the complete part is moved to its final name.
@@ -1189,6 +1265,8 @@ async fn download_tree(
     progress: Option<ProgressFn>,
     cancel: Option<&Cancel>,
 ) -> Result<(), CoreError> {
+    let total = remote_tree_size(client, remote_dir).await?;
+    let mut tree_progress = TreeProgress::new(progress, total);
     let mut queue: VecDeque<(String, String)> = VecDeque::new();
     queue.push_back((remote_dir.to_string(), local_dir.to_string()));
     while let Some((remote_dir, local_dir)) = queue.pop_front() {
@@ -1203,8 +1281,17 @@ async fn download_tree(
                 queue.push_back((entry.path, dest));
                 continue;
             }
-            download_one_file(client, vfs, fingerprint, &entry, &local_dir, progress.clone(), cancel)
-                .await?;
+            download_one_file(
+                client,
+                vfs,
+                fingerprint,
+                &entry,
+                &local_dir,
+                tree_progress.file_callback(),
+                cancel,
+            )
+            .await?;
+            tree_progress.file_finished(entry.size);
         }
     }
     Ok(())
@@ -1219,6 +1306,8 @@ async fn upload_tree(
     progress: Option<ProgressFn>,
     cancel: Option<&Cancel>,
 ) -> Result<(), CoreError> {
+    let total = local_tree_size(vfs, local_dir).await?;
+    let mut tree_progress = TreeProgress::new(progress, total);
     let mut queue: VecDeque<(String, String)> = VecDeque::new();
     queue.push_back((local_dir.to_string(), remote_dir.to_string()));
     while let Some((local_dir, remote_dir)) = queue.pop_front() {
@@ -1235,16 +1324,18 @@ async fn upload_tree(
             }
             let reader = vfs.open_read(&entry.path).await?;
             let dest = child_path(&remote_dir, &name);
+            let file_progress = tree_progress.file_callback();
             match cancel {
                 Some(cancel) => {
                     client
-                        .upload_reader_cancellable(reader, entry.size, &dest, progress.clone(), cancel)
+                        .upload_reader_cancellable(reader, entry.size, &dest, file_progress, cancel)
                         .await?;
                 }
                 None => {
-                    client.upload_reader(reader, entry.size, &dest, progress.clone()).await?;
+                    client.upload_reader(reader, entry.size, &dest, file_progress).await?;
                 }
             }
+            tree_progress.file_finished(entry.size);
         }
     }
     Ok(())

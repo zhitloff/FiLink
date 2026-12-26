@@ -330,6 +330,129 @@ async fn cancelled_transfer_reports_and_cleans_up() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A folder copy reports one cumulative progress bar for all files: finishing
+/// the first file of a multi-file folder must not look like 100 % of the copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn folder_transfer_progress_covers_all_files() {
+    let base = std::env::temp_dir().join(format!("filink-e2e-progress-{}", Uuid::new_v4()));
+    let a_share = base.join("share-a");
+    let b_share = base.join("share-b");
+    std::fs::create_dir_all(&a_share).unwrap();
+    std::fs::create_dir_all(&b_share).unwrap();
+
+    let a = Core::new(base.join("a")).unwrap();
+    let b = Core::new(base.join("b")).unwrap();
+    a.set_share(a_share.clone(), true).await.unwrap();
+    b.set_share(b_share.clone(), true).await.unwrap();
+    a.set_alias("E2E-PROG-A".into()).await.unwrap();
+    b.set_alias("E2E-PROG-B".into()).await.unwrap();
+
+    let file_size = 1_200_000usize;
+    let module_b = b_share.join("module");
+    std::fs::create_dir_all(&module_b).unwrap();
+    std::fs::write(module_b.join("one.bin"), vec![1u8; file_size]).unwrap();
+    std::fs::write(module_b.join("two.bin"), vec![2u8; file_size]).unwrap();
+
+    let module_a = a_share.join("module");
+    std::fs::create_dir_all(&module_a).unwrap();
+    std::fs::write(module_a.join("one.bin"), vec![3u8; file_size]).unwrap();
+    std::fs::write(module_a.join("two.bin"), vec![4u8; file_size]).unwrap();
+
+    a.start().await.unwrap();
+    b.start().await.unwrap();
+    let b_fp = wait_for_alias(&a, "E2E-PROG-B").await;
+    let total = (file_size * 2) as u64;
+
+    // Download folder B -> A into a fresh subfolder.
+    std::fs::create_dir(a_share.join("incoming")).unwrap();
+    let incoming_v = local_join(&a_share, "incoming");
+    let mut events = a.subscribe();
+    let cancel = filink_core::Cancel::new();
+    let dest = tokio::time::timeout(
+        Duration::from_secs(30),
+        a.download_with(
+            "dl-folder".into(),
+            &b_fp,
+            "/module",
+            &incoming_v,
+            Some(cancel),
+        ),
+    )
+    .await
+    .expect("folder download hung")
+    .expect("folder download failed");
+    assert_eq!(dest, local_join(&a_share, "incoming/module"));
+    let mut samples = Vec::new();
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
+        match &event {
+            CoreEvent::TransferProgress { id, done, total: sample_total, .. }
+                if id == "dl-folder" =>
+            {
+                samples.push((*done, *sample_total));
+            }
+            CoreEvent::TransferDone { id, .. } if id == "dl-folder" => break,
+            _ => {}
+        }
+    }
+    assert!(!samples.is_empty(), "folder download emitted no progress");
+    assert!(
+        samples.iter().all(|&(_, sample_total)| sample_total == total),
+        "folder progress must use the whole folder size: {samples:?}"
+    );
+    assert!(
+        samples
+            .iter()
+            .any(|&(done, _)| done > 0 && done < total),
+        "first file must not jump straight to 100 %: {samples:?}"
+    );
+
+    // Upload folder A -> B.
+    let mut events = a.subscribe();
+    let module_a_v = local_join(&a_share, "module");
+    let cancel = filink_core::Cancel::new();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        a.upload_with(
+            "up-folder".into(),
+            &b_fp,
+            &module_a_v,
+            "/",
+            Some(cancel),
+        ),
+    )
+    .await
+    .expect("folder upload hung")
+    .expect("folder upload failed");
+    let mut samples = Vec::new();
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(300), events.recv()).await {
+        match &event {
+            CoreEvent::TransferProgress { id, done, total: sample_total, .. }
+                if id == "up-folder" =>
+            {
+                samples.push((*done, *sample_total));
+            }
+            CoreEvent::TransferDone { id, .. } if id == "up-folder" => break,
+            _ => {}
+        }
+    }
+    assert!(!samples.is_empty(), "folder upload emitted no progress");
+    assert!(
+        samples.iter().all(|&(_, sample_total)| sample_total == total),
+        "folder upload progress must use the whole folder size: {samples:?}"
+    );
+    assert!(
+        samples
+            .iter()
+            .any(|&(done, _)| done > 0 && done < total),
+        "first uploaded file must not jump straight to 100 %: {samples:?}"
+    );
+    assert_eq!(std::fs::read(b_share.join("module (1)").join("one.bin")).unwrap().len(), file_size);
+
+    a.stop().await;
+    b.stop().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// `allowWrites = false` must block peers, not the local panel: the desktop
 /// still saves a downloaded file into its own shared folder.
 #[tokio::test(flavor = "multi_thread")]
