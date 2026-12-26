@@ -821,9 +821,8 @@ impl Core {
             return Ok(dest);
         }
 
-        // Single file: upload into a resumable staging part on the peer, then
-        // move it into place under a unique final name.
-        ensure_remote_parts_dir(&client).await?;
+        // Single file: upload into a resumable staging part in the destination
+        // folder on the peer, then move it into place under a unique final name.
         let part = upload_part_path(
             &self.identity.fingerprint,
             local_path,
@@ -1075,11 +1074,6 @@ async fn local_entries(vfs: &dyn Vfs, path: &str) -> Result<Vec<FileEntry>, Core
     Ok(entries)
 }
 
-/// Root-level folder inside a shared root holding resumable transfer parts.
-/// `LocalVfs` hides every `.filink-*` name from listings and peers.
-const PARTS_DIR: &str = "/.filink-parts";
-const PARTS_PREFIX: &str = "/.filink-parts/";
-
 /// Stable 64-bit FNV-1a over a list of strings (with a separator so
 /// `["ab", "c"]` and `["a", "bc"]` differ). Used only for staging file names.
 fn fnv1a64(parts: &[&str]) -> u64 {
@@ -1096,8 +1090,12 @@ fn fnv1a64(parts: &[&str]) -> u64 {
 }
 
 /// Where an interrupted download of `remote_path` into `dest_dir` keeps its
-/// bytes. The remote size and modification time are part of the name, so a
-/// file that changed on the peer never resumes from stale bytes.
+/// bytes. The part lives in the destination folder itself so the final rename
+/// is an atomic metadata-only operation on the same filesystem (never a
+/// cross-volume copy, and never an `EXDEV` failure). Every `.filink-*` name
+/// is hidden from listings by all VFS backends. The remote size and
+/// modification time are part of the name, so a file that changed on the peer
+/// never resumes from stale bytes.
 fn download_part_path(
     fingerprint: &str,
     remote_path: &str,
@@ -1108,12 +1106,14 @@ fn download_part_path(
     let size = size.to_string();
     let modified = modified.map(|m| m.to_string()).unwrap_or_default();
     let hash = fnv1a64(&["dl", fingerprint, remote_path, dest_dir, &size, &modified]);
-    format!("{PARTS_PREFIX}dl-{hash:016x}.part")
+    child_path(dest_dir, &format!(".filink-dl-{hash:016x}.part"))
 }
 
 /// Where an interrupted upload of a local file keeps its bytes on the peer.
-/// The sender's identity, local path, size and mtime make the name unique to
-/// this file and this version of it.
+/// Like downloads it stages next to the destination, inside the same shared
+/// folder, so finalizing the upload is a native rename instead of SharedVfs'
+/// cross-share copy. The sender's identity, local path, size and mtime make
+/// the name unique to this file and this version of it.
 fn upload_part_path(
     own_fingerprint: &str,
     local_path: &str,
@@ -1125,23 +1125,7 @@ fn upload_part_path(
     let size = size.to_string();
     let modified = modified.map(|m| m.to_string()).unwrap_or_default();
     let hash = fnv1a64(&["up", own_fingerprint, local_path, &size, &modified, remote_dir, name]);
-    format!("{PARTS_PREFIX}up-{hash:016x}.part")
-}
-
-async fn ensure_local_parts_dir(vfs: &dyn Vfs) -> Result<(), CoreError> {
-    match vfs.create_dir(PARTS_DIR).await {
-        Ok(()) | Err(VfsError::AlreadyExists) => Ok(()),
-        Err(err) => Err(err.into()),
-    }
-}
-
-async fn ensure_remote_parts_dir(client: &PeerClient) -> Result<(), CoreError> {
-    match client.create_dir(PARTS_DIR).await {
-        Ok(()) => Ok(()),
-        // 409: the staging folder already exists on the peer.
-        Err(ClientError::Api { status, .. }) if status.as_u16() == 409 => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+    child_path(remote_dir, &format!(".filink-up-{hash:016x}.part"))
 }
 
 /// Download one remote file into `dest_dir` through its staging part. Bytes
@@ -1157,7 +1141,6 @@ async fn download_one_file(
     progress: Option<ProgressFn>,
     cancel: Option<&Cancel>,
 ) -> Result<String, CoreError> {
-    ensure_local_parts_dir(vfs).await?;
     let part = download_part_path(fingerprint, &entry.path, dest_dir, entry.size, entry.modified);
     let have = match vfs.metadata(&part).await {
         Ok(found) => found.size,
@@ -1466,12 +1449,13 @@ mod tests {
             remote.size,
             remote.modified,
         );
-        let part_file = base
-            .join("a")
-            .join(".filink-parts")
-            .join(file_name_of(&part));
-        std::fs::create_dir_all(part_file.parent().unwrap()).unwrap();
+        let part_file = a_share.join(file_name_of(&part));
         std::fs::write(&part_file, &download_payload[..123_456]).unwrap();
+
+        // The in-progress part lives next to its destination (same filesystem,
+        // so the final rename is instant) and is hidden from listings.
+        let during = a.browse_local(&a_share_v, 0, 100).await.unwrap();
+        assert!(during.entries.iter().all(|entry| !entry.name.starts_with(".filink-")));
 
         let dest = a.download(&b_fp, "/video.bin", &a_share_v).await.unwrap();
         assert_eq!(dest, format!("{a_share_v}/video.bin"));
@@ -1482,9 +1466,9 @@ mod tests {
         );
         assert!(!part_file.exists(), "the part is moved, not copied");
 
-        // The staging folder is hidden from listings.
+        // The staging file is hidden from listings.
         let listing = a.browse_local(&a_share_v, 0, 100).await.unwrap();
-        assert!(listing.entries.iter().all(|entry| entry.name != ".filink-parts"));
+        assert!(listing.entries.iter().all(|entry| !entry.name.starts_with(".filink-")));
         assert!(listing.entries.iter().any(|entry| entry.name == "video.bin"));
 
         // ---- upload resume ------------------------------------------------
@@ -1505,8 +1489,7 @@ mod tests {
             "/",
             "photo.raw",
         );
-        let peer_part_file = b_share.join(".filink-parts").join(file_name_of(&peer_part));
-        std::fs::create_dir_all(peer_part_file.parent().unwrap()).unwrap();
+        let peer_part_file = b_share.join(file_name_of(&peer_part));
         std::fs::write(&peer_part_file, &upload_payload[..77_777]).unwrap();
 
         let remote_dest = a.upload(&b_fp, &local_photo, "/").await.unwrap();
@@ -1517,9 +1500,84 @@ mod tests {
             "the peer must keep the seeded head and receive only the tail"
         );
         assert!(!peer_part_file.exists(), "the part is renamed into place");
-        // Neither side lists the staging folder.
+        // The peer never lists hidden staging files.
         let peer_listing = a.browse_peer(&b_fp, "/", 0, 100).await.unwrap();
-        assert!(peer_listing.entries.iter().all(|entry| entry.name != ".filink-parts"));
+        assert!(peer_listing.entries.iter().all(|entry| !entry.name.starts_with(".filink-")));
+
+        a.stop().await;
+        b.stop().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// With several shared folders an upload stages next to its destination
+    /// inside the target share, not in the first writable share. Finalizing is
+    /// then a same-mount rename instead of SharedVfs copying the whole file
+    /// between shares (the slow path after 0.18.0), and interrupted uploads
+    /// still resume from that destination-local part.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn multi_share_upload_stages_inside_destination_share() {
+        let base = std::env::temp_dir().join(format!("filink-multi-stage-{}", Uuid::new_v4()));
+        let docs = base.join("Docs");
+        let videos = base.join("Videos");
+        let a_share = base.join("a-share");
+        for dir in [&docs, &videos, &a_share] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let payload: Vec<u8> = (0..250_000u32).map(|i| (i % 239) as u8).collect();
+        std::fs::write(a_share.join("clip.bin"), &payload).unwrap();
+
+        let a = Core::new(base.join("a")).unwrap();
+        let b = Core::new(base.join("b")).unwrap();
+        a.set_share(a_share.clone(), true).await.unwrap();
+        b.set_shares(vec![
+            SharedFolder::new(&docs, ShareAccess::ReadWrite),
+            SharedFolder::new(&videos, ShareAccess::ReadWrite),
+        ])
+        .await
+        .unwrap();
+        a.set_alias("STAGE-A".into()).await.unwrap();
+        b.set_alias("STAGE-B".into()).await.unwrap();
+
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let b_fp = wait_for_peer(&a, "STAGE-B").await;
+
+        let a_share_v = SystemVfs::virtual_path(&a_share).unwrap();
+        let local_photo = format!("{a_share_v}/clip.bin");
+        let local = a
+            .browse_local(&a_share_v, 0, 100)
+            .await
+            .unwrap()
+            .entries
+            .into_iter()
+            .find(|entry| entry.name == "clip.bin")
+            .unwrap();
+
+        let part = upload_part_path(
+            &a.device_info().fingerprint,
+            &local_photo,
+            local.size,
+            local.modified,
+            "/Videos",
+            "clip.bin",
+        );
+        // The part is resolved against the destination share, so it lands
+        // inside /Videos rather than in the first share or a root staging dir.
+        assert!(part.starts_with("/Videos/.filink-up-"), "unexpected part path: {part}");
+        let peer_part_file = videos.join(file_name_of(&part));
+        std::fs::write(&peer_part_file, &payload[..50_000]).unwrap();
+        // While a part is in flight it stays hidden from peer listings.
+        let listing = a.browse_peer(&b_fp, "/Videos", 0, 100).await.unwrap();
+        assert!(listing.entries.iter().all(|entry| !entry.name.starts_with(".filink-")));
+
+        let remote_dest = a.upload(&b_fp, &local_photo, "/Videos").await.unwrap();
+        assert_eq!(remote_dest, "/Videos/clip.bin");
+        assert_eq!(std::fs::read(videos.join("clip.bin")).unwrap(), payload);
+        assert!(
+            !docs.join(".filink-parts").exists(),
+            "upload must not touch the first share's staging area"
+        );
+        assert!(!videos.join(file_name_of(&part)).exists());
 
         a.stop().await;
         b.stop().await;

@@ -18,8 +18,8 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use filink_protocol::{
-    content_type_of, ApiErrorBody, BrowseRequest, BrowseResponse, DeleteRequest, DeviceInfo,
-    EntryKind, FileEntry, MkdirRequest, RenameRequest, UploadResult,
+    content_type_of, file_name_of, ApiErrorBody, BrowseRequest, BrowseResponse, DeleteRequest,
+    DeviceInfo, EntryKind, FileEntry, MkdirRequest, RenameRequest, UploadResult,
 };
 use filink_vfs::{Vfs, VfsError};
 use serde::Deserialize;
@@ -247,11 +247,11 @@ async fn upload(
     drop(writer);
     if let Some(err) = failure {
         // An interrupted upload (dropped connection, cancelled transfer) must
-        // not leave a half-written *final* file on the peer. Staging files in
-        // `.filink-parts/` are kept so the next attempt can resume from them,
-        // and a resumed upload (`offset > 0`) appends to an existing file on
-        // purpose.
-        if query.offset == 0 && !query.path.starts_with(PARTS_PREFIX) {
+        // not leave a half-written *final* file on the peer. Hidden `.filink-*`
+        // staging files (and legacy `/.filink-parts/` parts) are kept so the
+        // next attempt can resume from them, and a resumed upload
+        // (`offset > 0`) appends to an existing file on purpose.
+        if query.offset == 0 && !is_staging_path(&query.path) {
             let _ = service.vfs.remove(&query.path).await;
         }
         return Err(err);
@@ -259,9 +259,12 @@ async fn upload(
     Ok(Json(UploadResult { written }))
 }
 
-/// Receiver-side counterpart of the sender's `.filink-parts/` staging folder.
-/// Uploads that land here are resumable partial files, not final ones.
-pub const PARTS_PREFIX: &str = "/.filink-parts/";
+/// Whether `path` is a resumable transfer part rather than a final file.
+/// New uploads stage as a hidden `.filink-*` file next to the destination;
+/// the root `/.filink-parts/` prefix is still recognized for older peers.
+fn is_staging_path(path: &str) -> bool {
+    path.starts_with("/.filink-parts/") || file_name_of(path).starts_with(".filink-")
+}
 
 async fn mkdir(
     State(service): State<Service>,
@@ -374,6 +377,14 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_staging_paths() {
+        assert!(is_staging_path("/.filink-up-abc.part"));
+        assert!(is_staging_path("/Docs/.filink-up-abc.part"));
+        assert!(is_staging_path("/.filink-parts/up-abc.part"));
+        assert!(!is_staging_path("/Docs/report.pdf"));
+    }
 
     #[test]
     fn parses_ranges() {
