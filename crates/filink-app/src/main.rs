@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use rune::tok::{self, Theme, radius, type_};
 use rune::{
-    App, AppHandle, AppSpec, CloseResponse, Color, ColorScheme, Cursor, Cx, El, FileDialogOptions,
+    App, AppHandle, AppSpec, Chrome, CloseResponse, Color, ColorScheme, Cursor, Cx, El,
+    FileDialogOptions,
     Key, KeyEvent, LineCap, LoginItemError, LoginItemOptions, LoginItemStatus, ScrollSpec, Shape,
     TextEdit, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WakeKey, canvas, col, el, row,
     spacer, text, text_input,
@@ -1694,7 +1695,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // this they draw white (unreadable in the light theme).
     cx.foreground(t.text);
     let (width, height) = cx.window_size();
-    let [top, right, bottom, left] = cx.safe_area();
+    let [safe_top, right, bottom, left] = cx.safe_area();
+    let top = safe_top.max(cx.full_screen_top_inset());
     let wide = width >= WIDE_BREAKPOINT;
 
     let body: El = if wide {
@@ -1870,6 +1872,7 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: AppTheme, wide: bool) -> El {
     });
 
     let left = row()
+        .key("brand")
         .gap(8.0)
         .center_y()
         .child(
@@ -1905,15 +1908,25 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: AppTheme, wide: bool) -> El {
         right = right.child(shares_button).child(gear);
     }
 
+    // On macOS the window uses a full-size content view, so the traffic
+    // lights sit over the top-left of the view: keep the brand clear of them.
+    let titlebar_inset = cx.titlebar_inset();
+    let pad_left = if titlebar_inset > 0.0 {
+        titlebar_inset + 10.0
+    } else {
+        14.0
+    };
     let mut bar = row()
         .key("topbar")
         .w_full()
         .h(48.0)
-        .px(14.0)
+        .pl(pad_left)
+        .pr(14.0)
         .gap(10.0)
         .center_y()
         .justify_between()
         .fill(t.bg)
+        .window_drag()
         .child(left)
         .child(right);
 
@@ -1942,7 +1955,6 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: AppTheme, wide: bool) -> El {
                 },
             ));
     }
-    let _ = cx;
     bar.border(1.0, t.separator)
 }
 
@@ -4002,7 +4014,13 @@ fn main() {
     let hidden_start = has_cli_flag(HIDDEN_FLAG);
     let headless = is_headless_cli();
 
-    let app = App::new(spec());
+    // The macOS window keeps its full-size content view (Rune's default), but
+    // only the header's explicit .window_drag() regions move the window so
+    // controls in the top bar stay clickable under the traffic lights band.
+    let app = App::new(spec()).chrome(Chrome {
+        drag_regions: true,
+        ..Chrome::DEFAULT
+    });
     let handle = app.handle();
     let tray = if headless {
         None
@@ -4037,6 +4055,40 @@ fn main() {
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn macos_traffic_lights_do_not_overlap_topbar_content() {
+        let mut rt = Runtime::new(State::new(), view, (1180.0, 760.0), Env::new(true, 1.0));
+        rt.set_titlebar_inset(67.0);
+        rt.frame(0.0);
+        let brand = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("brand"))
+            .expect("brand block missing");
+        assert!(
+            brand.rect[0] >= 77.0,
+            "topbar content must clear the traffic lights: {:?}",
+            brand.rect
+        );
+
+        // In full screen the controls are gone; the revealed menu bar instead
+        // pushes the whole view down.
+        rt.set_full_screen_top_inset(38.0);
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let topbar = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("topbar"))
+            .expect("topbar missing");
+        assert!(
+            topbar.rect[1] >= 38.0,
+            "topbar under full-screen chrome: {:?}",
+            topbar.rect
+        );
+    }
 
     #[test]
     fn renders_without_a_device_list() {
