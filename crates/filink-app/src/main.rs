@@ -1892,14 +1892,7 @@ fn topbar(s: &State, cx: &mut Cx<State>, t: AppTheme, wide: bool) -> El {
         .key("brand")
         .gap(8.0)
         .center_y()
-        .child(
-            el()
-                .size(22.0, 22.0)
-                .radius(6.0)
-                .fill(t.accent)
-                .center()
-                .child(text("F").font(type_::LABEL).color(Color::WHITE)),
-        )
+        .child(brand_logo())
         .child(
             col()
                 .gap(1.0)
@@ -3640,6 +3633,31 @@ fn mini_icon_button(
 
 // ----- vector icons (16 px viewBox) ----------------------------------------
 
+/// Application logo shown in the top bar: a blue rounded tile with two
+/// opposing horizontal transfer arrows, matching the desktop app icon.
+fn brand_logo() -> El {
+    let top_arrow = "M6.5 7.6 H12.9 V5.6 L18.5 8.7 L12.9 11.8 V9.8 H6.5 Z";
+    let bottom_arrow = "M17.5 14.2 H11.1 V12.2 L5.5 15.3 L11.1 18.4 V16.4 H17.5 Z";
+    let arrows = Shape::new()
+        .view_box(24.0, 24.0)
+        .fill_svg(top_arrow, Color::WHITE)
+        .fill_svg(bottom_arrow, Color::srgb_u8(0xe6, 0xf3, 0xfc));
+    el()
+        .key("brand-logo")
+        .size(24.0, 24.0)
+        .radius(7.0)
+        .linear_gradient(
+            std::f32::consts::PI,
+            [
+                (0.0, Color::srgb_u8(0x58, 0xb2, 0xf2)),
+                (1.0, Color::srgb_u8(0x27, 0x78, 0xc6)),
+            ],
+        )
+        .border(1.0, Color::srgba_u8(0xff, 0xff, 0xff, 0x38))
+        .center()
+        .child(canvas(arrows).size(24.0, 24.0))
+}
+
 fn stroke_icon(d: &str, size: f32, color: Color) -> El {
     let shape = Shape::new()
         .view_box(16.0, 16.0)
@@ -4122,6 +4140,7 @@ mod tests {
         let mut rt = Runtime::new(State::new(), view, (1180.0, 760.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert!(rt.find("topbar").is_some());
+        assert!(rt.find("brand-logo").is_some());
         assert!(rt.find("local-pane").is_some());
         assert!(rt.find("remote-pane").is_some());
     }
